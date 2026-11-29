@@ -37,7 +37,14 @@ except ImportError:
 # 1. KONFIGURASI TERPUSAT (MT5 HEADWAY: VOL_100 & VOL_88, MODE, & GLOBAL)
 # ==============================================================================
 
-EPS: float = 1e-8
+EPS: float = 1e-10
+
+_raw_http_base = os.getenv("PUBLIC_DATA_BASE_URL", "").strip().rstrip("/")
+_raw_ws_url = os.getenv("WS_ENDPOINT_URL", "").strip()
+# Auto-route jika user tidak sengaja menaruh wss:// / ws:// di PUBLIC_DATA_BASE_URL
+if _raw_http_base.lower().startswith(("ws://", "wss://")) and not _raw_ws_url:
+    _raw_ws_url = _raw_http_base
+    _raw_http_base = ""
 
 GLOBAL_CONFIG: Dict[str, Any] = {
     "db_path": os.getenv("DB_PATH", "trading_signals.db"),
@@ -48,8 +55,8 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "max_daily_signals_total": int(os.getenv("MAX_DAILY_SIGNALS_TOTAL", "12")),
     "auto_create_local_template": os.getenv("AUTO_CREATE_LOCAL_TEMPLATE", "true").lower() == "true",
     "strict_remote_data": os.getenv("STRICT_REMOTE_DATA", "false").lower() == "true",
-    "public_data_base_url": os.getenv("PUBLIC_DATA_BASE_URL", "").strip().rstrip("/"),
-    "ws_endpoint_url": os.getenv("WS_ENDPOINT_URL", "").strip(),
+    "public_data_base_url": _raw_http_base,
+    "ws_endpoint_url": _raw_ws_url,
     "ws_timeout_sec": float(os.getenv("WS_TIMEOUT_SEC", "6.0")),
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "30")),
@@ -60,17 +67,16 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "send_chart_on_signal": os.getenv("SEND_CHART_ON_SIGNAL", "false").lower() == "true",
 }
 
-# Konfigurasi per simbol khusus MT5 Broker Headway
-# Catatan kalibrasi:
-#   calibrated_price = (raw_price * price_scale) + price_offset
-#   Untuk kalkulasi mode Futures/Contract:
-#   risk_per_lot_usd = (abs(entry - sl) / tick_size) * tick_value * contract_size
+# Konfigurasi per simbol dikalibrasi terhadap Quote MT5 Broker Headway:
+#   - VOL_100: 7 desimal (~100.4991313 / 100.4991528), spread ~215 poin (0.0000215)
+#   - VOL_88 : 0 desimal (~1066506 / 1066622), spread ~116 poin
+# Pastikan tick_value & contract_size disesuaikan dengan menu Spesifikasi di MT5 Headway Anda.
 SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
     "VOL_100": {
         "mt5_symbol": "VOL_100",
         "ws_symbol": os.getenv("WS_SYMBOL_VOL_100", "R_100"),
-        "digits": int(os.getenv("DIGITS_VOL_100", "2")),
-        "tick_size": float(os.getenv("TICK_SIZE_VOL_100", "0.01")),
+        "digits": int(os.getenv("DIGITS_VOL_100", "7")),
+        "tick_size": float(os.getenv("TICK_SIZE_VOL_100", "0.0000001")),
         "tick_value": float(os.getenv("TICK_VALUE_VOL_100", "0.01")),
         "contract_size": float(os.getenv("CONTRACT_SIZE_VOL_100", "1.0")),
         "calc_mode": os.getenv("CALC_MODE_VOL_100", "FUTURES"),
@@ -79,21 +85,21 @@ SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
         "lot_min": 0.01,
         "lot_step": 0.01,
         "lot_max": 50.00,
-        "spread_points": int(os.getenv("SPREAD_PTS_VOL_100", "45")),       # 0.45 poin harga
-        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_100", "15")),   # 0.15 poin harga
+        "spread_points": int(os.getenv("SPREAD_PTS_VOL_100", "215")),      # 0.0000215 (sesuai MT5 Headway)
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_100", "60")),   # 0.0000060
         "commission_per_lot_usd": float(os.getenv("COMM_VOL_100", "0.0")),
-        "min_stop_ticks": 50,                                              # min jarak SL/TP1 = 0.50
-        "max_spread_to_sl_ratio": 0.28,
-        "max_single_bar_jump_pct": 0.065,
-        "synthetic_annual_vol": 1.00,
-        "synthetic_seed_price": 1520.00,
+        "min_stop_ticks": 600,                                             # min jarak SL/TP1 = 0.0000600
+        "max_spread_to_sl_ratio": 0.30,
+        "max_single_bar_jump_pct": 0.005,
+        "synthetic_annual_vol": 0.00022,                                   # range harian ~0.00116
+        "synthetic_seed_price": 100.4991313,
         "synthetic_seed": 10042,
     },
     "VOL_88": {
         "mt5_symbol": "VOL_88",
         "ws_symbol": os.getenv("WS_SYMBOL_VOL_88", "R_75"),
-        "digits": int(os.getenv("DIGITS_VOL_88", "3")),
-        "tick_size": float(os.getenv("TICK_SIZE_VOL_88", "0.001")),
+        "digits": int(os.getenv("DIGITS_VOL_88", "0")),
+        "tick_size": float(os.getenv("TICK_SIZE_VOL_88", "1.0")),
         "tick_value": float(os.getenv("TICK_VALUE_VOL_88", "0.001")),
         "contract_size": float(os.getenv("CONTRACT_SIZE_VOL_88", "1.0")),
         "calc_mode": os.getenv("CALC_MODE_VOL_88", "FUTURES"),
@@ -102,14 +108,14 @@ SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
         "lot_min": 0.01,
         "lot_step": 0.01,
         "lot_max": 50.00,
-        "spread_points": int(os.getenv("SPREAD_PTS_VOL_88", "320")),      # 0.320 poin harga
-        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_88", "110")),  # 0.110 poin harga
+        "spread_points": int(os.getenv("SPREAD_PTS_VOL_88", "116")),      # 116 poin (sesuai MT5 Headway)
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_88", "35")),    # 35 poin
         "commission_per_lot_usd": float(os.getenv("COMM_VOL_88", "0.0")),
-        "min_stop_ticks": 250,                                             # min jarak SL/TP1 = 0.250
+        "min_stop_ticks": 300,                                             # min jarak SL/TP1 = 300 poin
         "max_spread_to_sl_ratio": 0.28,
-        "max_single_bar_jump_pct": 0.058,
-        "synthetic_annual_vol": 0.88,
-        "synthetic_seed_price": 845.000,
+        "max_single_bar_jump_pct": 0.050,
+        "synthetic_annual_vol": 0.13,                                      # range harian ~7,500 poin
+        "synthetic_seed_price": 1066506.0,
         "synthetic_seed": 88042,
     },
 }
@@ -258,8 +264,8 @@ def utc_now() -> datetime:
 def round_to_tick(price: float, tick_size: float, digits: int) -> float:
     if not math.isfinite(price) or tick_size <= 0:
         raise ValueError(f"Invalid price/tick_size: price={price}, tick_size={tick_size}")
-    d_price = Decimal(str(price))
-    d_tick = Decimal(str(tick_size))
+    d_price = Decimal(f"{price:.12f}")
+    d_tick = Decimal(f"{tick_size:.12f}".rstrip("0").rstrip(".") or "1")
     ticks = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     snapped = ticks * d_tick
     fmt = Decimal("1." + ("0" * digits)) if digits > 0 else Decimal("1")
@@ -267,6 +273,8 @@ def round_to_tick(price: float, tick_size: float, digits: int) -> float:
 
 
 def format_price(price: float, digits: int) -> str:
+    if digits <= 0:
+        return f"{int(round(price))}"
     return f"{price:.{digits}f}"
 
 
@@ -329,20 +337,21 @@ def validate_price_order(
     if any(not math.isfinite(v) or v <= 0 for v in values):
         return False, "NON_FINITE_OR_NON_POSITIVE_PRICE"
 
+    tol = min_stop_dist * 1e-6
     if direction == "BUY":
         if not (sl < entry < tp1 < tp2 < tp3):
             return False, f"ORDER_BROKEN_BUY: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
-        if (entry - sl) < min_stop_dist - EPS:
-            return False, f"SL_TOO_TIGHT_BUY: dist={entry - sl:.6f} < min={min_stop_dist:.6f}"
-        if (tp1 - entry) < min_stop_dist - EPS:
-            return False, f"TP1_TOO_TIGHT_BUY: dist={tp1 - entry:.6f} < min={min_stop_dist:.6f}"
+        if (entry - sl) < min_stop_dist - tol:
+            return False, f"SL_TOO_TIGHT_BUY: dist={entry - sl:.8f} < min={min_stop_dist:.8f}"
+        if (tp1 - entry) < min_stop_dist - tol:
+            return False, f"TP1_TOO_TIGHT_BUY: dist={tp1 - entry:.8f} < min={min_stop_dist:.8f}"
     elif direction == "SELL":
         if not (sl > entry > tp1 > tp2 > tp3):
             return False, f"ORDER_BROKEN_SELL: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
-        if (sl - entry) < min_stop_dist - EPS:
-            return False, f"SL_TOO_TIGHT_SELL: dist={sl - entry:.6f} < min={min_stop_dist:.6f}"
-        if (entry - tp1) < min_stop_dist - EPS:
-            return False, f"TP1_TOO_TIGHT_SELL: dist={entry - tp1:.6f} < min={min_stop_dist:.6f}"
+        if (sl - entry) < min_stop_dist - tol:
+            return False, f"SL_TOO_TIGHT_SELL: dist={sl - entry:.8f} < min={min_stop_dist:.8f}"
+        if (entry - tp1) < min_stop_dist - tol:
+            return False, f"TP1_TOO_TIGHT_SELL: dist={entry - tp1:.8f} < min={min_stop_dist:.8f}"
     else:
         return False, f"UNKNOWN_DIRECTION:{direction}"
 
@@ -600,6 +609,8 @@ def _parse_raw_ohlcv_payload(raw_text: str, source_hint: str) -> Optional[pd.Dat
 
 
 def _fetch_http_public_feed(url: str, timeout_sec: float) -> Optional[pd.DataFrame]:
+    if not url.lower().startswith(("http://", "https://")):
+        return None
     backoff = 1.0
     for _ in range(3):
         try:
@@ -629,6 +640,7 @@ def _fetch_public_websocket_candles(
     ws_symbol: str,
     tf: str,
     count: int,
+    tick_size: float,
     timeout_sec: float,
 ) -> Optional[pd.DataFrame]:
     """
@@ -661,13 +673,9 @@ def _fetch_public_websocket_candles(
         if "epoch" in df.columns:
             df["timestamp"] = pd.to_datetime(df["epoch"], unit="s", utc=True)
         if "tick_volume" not in df.columns and "volume" not in df.columns:
-            df["tick_volume"] = (
-                (pd.to_numeric(df["high"], errors="coerce") - pd.to_numeric(df["low"], errors="coerce"))
-                .abs()
-                .fillna(0.0)
-                * 100.0
-                + 50.0
-            ).round(0)
+            h_col = pd.to_numeric(df["high"], errors="coerce")
+            l_col = pd.to_numeric(df["low"], errors="coerce")
+            df["tick_volume"] = (((h_col - l_col).abs().fillna(0.0) / max(tick_size, EPS)) + 50.0).round(0)
         return df
     except Exception:
         return None
@@ -687,10 +695,9 @@ def generate_coherent_ohlcv_templates(
 ) -> Dict[str, pd.DataFrame]:
     """
     Membangkitkan 1 deret dasar M5 koheren lalu melakukan resampling menjadi M15, H1, dan H4
-    sehingga struktur harga & tren antar-timeframe 100% sinkron.
+    sesuai presisi dan profil volatilitas masing-masing simbol MT5 Headway.
     """
     data_dir.mkdir(parents=True, exist_ok=True)
-    # 260 bar H4 * 48 bar M5/H4 = 12,480 bar M5 (+ buffer)
     total_m5_bars = max(TEMPLATE_BARS_COUNT["H4"] * 48 + 96, TEMPLATE_BARS_COUNT["M5"])
     tf_m5_sec = TIMEFRAME_SECONDS["M5"]
     now_epoch = int(utc_now().timestamp())
@@ -703,13 +710,13 @@ def generate_coherent_ohlcv_templates(
     dt_years = tf_m5_sec / (365.0 * 24.0 * 3600.0)
     base_sigma = annual_vol * math.sqrt(dt_years)
 
-    # Regime trend terstruktur (masing-masing rezim bertahan 120-260 bar M5 = 10-22 jam)
     returns = np.zeros(len(epochs), dtype=np.float64)
     idx = 0
     while idx < len(epochs):
         seg_len = int(rng.integers(120, 260))
         end_seg = min(len(epochs), idx + seg_len)
-        drift = float(rng.choice([-0.00032, -0.00018, 0.0, 0.00018, 0.00032], p=[0.20, 0.18, 0.24, 0.18, 0.20]))
+        drift_unit = base_sigma * 0.16
+        drift = float(rng.choice([-drift_unit, -drift_unit * 0.5, 0.0, drift_unit * 0.5, drift_unit], p=[0.20, 0.18, 0.24, 0.18, 0.20]))
         vol_mult = float(rng.uniform(0.80, 1.25))
         returns[idx:end_seg] = rng.normal(drift, base_sigma * vol_mult, size=end_seg - idx)
         idx = end_seg
@@ -755,7 +762,6 @@ def generate_coherent_ohlcv_templates(
                     "tick_volume": "sum",
                 }
             ).dropna()
-            # Buang bar yang masih belum lengkap di ujung paling akhir jika belum menutup siklus TF
             tf_sec = TIMEFRAME_SECONDS[tf]
             expected_last_closed = ((now_epoch // tf_sec) - 1) * tf_sec
             tf_df = tf_df[tf_df.index <= pd.to_datetime(expected_last_closed, unit="s", utc=True)]
@@ -841,9 +847,10 @@ def sanitize_and_validate_ohlcv(
     df["high"] = np.maximum(df["high"], np.maximum(df["open"], df["close"]))
     df["low"] = np.minimum(df["low"], np.minimum(df["open"], df["close"]))
 
+    tick_size = float(sym_cfg["tick_size"])
     if df["volume"].isna().all() or (df["volume"].fillna(0) <= 0).all():
         bar_range = (df["high"] - df["low"]).abs()
-        med_range = max(float(bar_range.median()), float(sym_cfg["tick_size"]))
+        med_range = max(float(bar_range.median()), tick_size)
         df["volume"] = ((bar_range / med_range) * 150.0 + 50.0).round(2)
     else:
         med_vol = float(df["volume"].dropna().median()) if not df["volume"].dropna().empty else 100.0
@@ -852,12 +859,12 @@ def sanitize_and_validate_ohlcv(
     max_jump = float(sym_cfg["max_single_bar_jump_pct"])
     returns = df["close"].pct_change().abs().fillna(0.0)
     bar_ranges = (df["high"] - df["low"]).abs()
-    med_atr = max(float(bar_ranges.rolling(20, min_periods=5).median().iloc[-1]), float(sym_cfg["tick_size"]))
+    med_atr = max(float(bar_ranges.rolling(20, min_periods=5).median().iloc[-1]), tick_size)
 
     latest_jump = float(returns.iloc[-1])
     latest_range = float(bar_ranges.iloc[-1])
     if latest_jump > max_jump and latest_range > 8.5 * med_atr:
-        return None, f"ANOMALY_SPIKE_LATEST (jump={latest_jump:.4f}, range={latest_range:.4f})"
+        return None, f"ANOMALY_SPIKE_LATEST (jump={latest_jump:.4f}, range={latest_range:.8f})"
 
     spike_mask = (returns > max_jump) & (bar_ranges > 9.0 * med_atr)
     spike_count = int(spike_mask.iloc[:-1].sum())
@@ -902,13 +909,6 @@ def fetch_symbol_timeframes_with_failover(
     sym_cfg: Dict[str, Any],
     auditor: ForensicAuditor,
 ) -> Tuple[Optional[Dict[str, pd.DataFrame]], Dict[str, str], List[str]]:
-    """
-    Mengambil semua TF untuk satu simbol dengan urutan failover:
-      1. HTTP URL per simbol+TF (DATA_URL_<SYMBOL>_<TF>)
-      2. HTTP base URL (PUBLIC_DATA_BASE_URL/<SYMBOL>_<TF>.csv/.json)
-      3. WebSocket publik opsional (WS_ENDPOINT_URL) — tahan error Cloudflare 520
-      4. File lokal repo data/<SYMBOL>_<TF>.csv/.json (atau bootstrap koheren bila belum ada)
-    """
     frames: Dict[str, pd.DataFrame] = {}
     sources: Dict[str, str] = {}
     outages: List[str] = []
@@ -948,6 +948,7 @@ def fetch_symbol_timeframes_with_failover(
                 str(sym_cfg["ws_symbol"]),
                 tf,
                 MIN_BARS_REQUIRED[tf] + 200,
+                float(sym_cfg["tick_size"]),
                 GLOBAL_CONFIG["ws_timeout_sec"],
             )
             if ws_raw is not None:
@@ -1006,13 +1007,14 @@ def fetch_symbol_timeframes_with_failover(
 # 6. INDIKATOR KUANTITATIF, STRUKTUR PASAR, WICK FILTER & REGIME
 # ==============================================================================
 
-def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     out = df.copy()
     close = out["close"]
     high = out["high"]
     low = out["low"]
     open_p = out["open"]
     vol = out["volume"]
+    min_atr = max(tick_size * 0.5, EPS)
 
     out["ema9"] = close.ewm(span=9, adjust=False).mean()
     out["ema21"] = close.ewm(span=21, adjust=False).mean()
@@ -1028,7 +1030,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
         ],
         axis=1,
     ).max(axis=1)
-    out["atr14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=EPS)
+    out["atr14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=min_atr)
     out["atr_rank"] = out["atr14"].rolling(100, min_periods=20).rank(pct=True).fillna(0.5)
 
     up_move = high.diff()
@@ -1036,7 +1038,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=out.index)
     minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=out.index)
 
-    tr_smooth = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=EPS)
+    tr_smooth = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=min_atr)
     out["plus_di"] = 100.0 * (plus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_smooth)
     out["minus_di"] = 100.0 * (minus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_smooth)
     dx = 100.0 * ((out["plus_di"] - out["minus_di"]).abs() / (out["plus_di"] + out["minus_di"] + EPS))
@@ -1056,7 +1058,7 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     vol_std = vol.rolling(20, min_periods=10).std(ddof=0)
     out["vol_z20"] = ((vol - vol_mean) / (vol_std + EPS)).fillna(0.0)
 
-    out["candle_range"] = (high - low).clip(lower=EPS)
+    out["candle_range"] = (high - low).clip(lower=min_atr)
     out["candle_body"] = (close - open_p).abs()
     out["upper_wick"] = (high - np.maximum(open_p, close)).clip(lower=0.0)
     out["lower_wick"] = (np.minimum(open_p, close) - low).clip(lower=0.0)
@@ -1424,7 +1426,7 @@ def evaluate_setup_at_index(
     if spread_price / max(raw_sl_dist, EPS) > float(sym_cfg["max_spread_to_sl_ratio"]):
         return {
             "decision": "NO_SIGNAL",
-            "reason": f"SPREAD_TO_SL_TOO_HIGH ({spread_price:.{digits}f}/{raw_sl_dist:.{digits}f})",
+            "reason": f"SPREAD_TO_SL_TOO_HIGH ({format_price(spread_price, digits)}/{format_price(raw_sl_dist, digits)})",
             "regime": regime,
             "score": score,
             "zscore": zscore,
@@ -1435,7 +1437,7 @@ def evaluate_setup_at_index(
         atr * float(mode_cfg["entry_zone_atr_mult"]),
         entry * float(mode_cfg["entry_zone_max_pct"]),
     )
-    zone_half = max(zone_half, tick_size * 5.0)
+    zone_half = max(zone_half, tick_size * 10.0)
     entry_min = round_to_tick(entry - zone_half, tick_size, digits)
     entry_max = round_to_tick(entry + zone_half, tick_size, digits)
 
@@ -1487,8 +1489,8 @@ def evaluate_setup_at_index(
         "score": score,
         "regime": regime,
         "zscore": round(zscore, 2),
-        "spread_price": round(spread_price, digits),
-        "slippage_price": round(slippage_price, digits),
+        "spread_price": round(spread_price, digits) if digits > 0 else round(spread_price),
+        "slippage_price": round(slippage_price, digits) if digits > 0 else round(slippage_price),
         "wick_tag": best_eval["wick_tag"],
         "adx": round(adx, 1),
         "rsi": round(rsi, 1),
@@ -2074,7 +2076,8 @@ def run_pipeline() -> int:
                 snapshots[symbol] = {"outage": True, "reason": sym_outages[-1] if sym_outages else "OUTAGE"}
                 continue
 
-            tf_frames = {tf: compute_indicators(df_tf) for tf, df_tf in raw_frames.items()}
+            tick_size = float(sym_cfg["tick_size"])
+            tf_frames = {tf: compute_indicators(df_tf, tick_size) for tf, df_tf in raw_frames.items()}
 
             m5_df = tf_frames[MODE_CONFIG["SCALP"]["primary_tf"]]
             latest_live_price = float(m5_df["close"].iloc[-1])
@@ -2120,7 +2123,7 @@ def run_pipeline() -> int:
                     if not (eval_res["entry_min"] <= latest_live_price <= eval_res["entry_max"]):
                         eval_res = {
                             "decision": "NO_SIGNAL",
-                            "reason": f"OUTSIDE_VALID_ENTRY_ZONE (live={latest_live_price:.{sym_cfg['digits']}f})",
+                            "reason": f"OUTSIDE_VALID_ENTRY_ZONE (live={format_price(latest_live_price, int(sym_cfg['digits']))})",
                             "regime": eval_res["regime"],
                             "score": eval_res["score"],
                             "zscore": eval_res["zscore"],
@@ -2176,7 +2179,9 @@ def run_pipeline() -> int:
 
                     msg = format_signal_notification(sig_payload, int(sym_cfg["digits"]))
                     if tf_sources.get(p_tf) == "TEMPLATE_LOCAL":
-                        msg += "\n⚠️ <i>Feed: TEMPLATE_LOCAL (hubungkan PUBLIC_DATA_BASE_URL / WS_ENDPOINT_URL)</i>"
+                        msg += "\n⚠️ <i>Data: TEMPLATE_LOCAL (hubungkan CSV/JSON Headway MT5 live!)</i>"
+                    elif tf_sources.get(p_tf) == "PUBLIC_WS":
+                        msg += "\n⚠️ <i>Data: PUBLIC_WS (pastikan WS_SYMBOL cocok dg Headway)</i>"
                     send_telegram_message(msg)
                     send_discord_message(msg)
                     db.record_signal(sig_payload)
