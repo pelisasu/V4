@@ -2,7 +2,6 @@ name: Synthetic Index Signal Bot (VOL_100 & VOL_88)
 
 on:
   schedule:
-    # Cron rapat setiap 5 menit (UTC) untuk evaluasi candle tertutup & perintah /check
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
@@ -35,13 +34,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Restore SQLite State, Data Templates & Backtest Chart
+      - name: Restore SQLite State & Backtest Chart
         uses: actions/cache/restore@v4
         with:
           path: |
             trading_signals.db
             backtest_performance.png
-            data/
           key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             trading-state-${{ github.ref_name }}-
@@ -68,7 +66,6 @@ jobs:
           path: |
             trading_signals.db
             backtest_performance.png
-            data/
           key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Upload State & Performance Chart Artifact
