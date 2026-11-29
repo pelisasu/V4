@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-Production Synthetic Index Signal Bot for VOL_100 & VOL_88 (MT5 Headway)
-Dual-Mode: SCALPING & SWING | Serverless GitHub Actions | SQLite State | Telegram /check
+Quantitative Multi-Asset Signal Bot for MT5 Headway (Mobile Execution)
+Assets  : BTCUSD & ETHUSD (24/7) | EURUSD & XAUUSD (Forex/Metals UTC Hours)
+Engine  : Orthogonal Multi-Factor (OLS t-Stat, Kaufman ER, Variance Ratio, RVWAP,
+          Market Structure BOS/ChoCh, Liquidity Sweep, Macro News Blackout,
+          Penalized Walk-Forward OOS Gate)
+State   : SQLite (trading_signals.db) | Telegram /check + Exponential Backoff
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN
+from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,96 +32,117 @@ import numpy as np
 import pandas as pd
 import requests
 
-try:
-    import websocket  # websocket-client (optional public WS failover)
-except ImportError:
-    websocket = None
-
 
 # ==============================================================================
-# 1. KONFIGURASI TERPUSAT (MT5 HEADWAY: VOL_100 & VOL_88, MODE, & GLOBAL)
+# 1. KONFIGURASI TERPUSAT (MT5 HEADWAY CENT $28.24)
 # ==============================================================================
 
 EPS: float = 1e-10
-
-_raw_http_base = os.getenv("PUBLIC_DATA_BASE_URL", "").strip().rstrip("/")
-_raw_ws_url = os.getenv("WS_ENDPOINT_URL", "").strip()
-# Auto-route jika user tidak sengaja menaruh wss:// / ws:// di PUBLIC_DATA_BASE_URL
-if _raw_http_base.lower().startswith(("ws://", "wss://")) and not _raw_ws_url:
-    _raw_ws_url = _raw_http_base
-    _raw_http_base = ""
 
 GLOBAL_CONFIG: Dict[str, Any] = {
     "db_path": os.getenv("DB_PATH", "trading_signals.db"),
     "chart_path": os.getenv("CHART_PATH", "backtest_performance.png"),
     "data_dir": os.getenv("DATA_DIR", "data"),
-    "account_balance_usd": float(os.getenv("ACCOUNT_BALANCE_USD", "250.0")),
-    "risk_per_trade_pct": float(os.getenv("RISK_PER_TRADE_PCT", "1.0")),
+    "account_type": os.getenv("ACCOUNT_TYPE", "CENT").strip().upper(),   # CENT / STANDARD
+    "account_balance_usd": float(os.getenv("ACCOUNT_BALANCE_USD", "28.24")),
+    "risk_per_trade_pct": float(os.getenv("RISK_PER_TRADE_PCT", "1.5")),
     "max_daily_signals_total": int(os.getenv("MAX_DAILY_SIGNALS_TOTAL", "12")),
-    "auto_create_local_template": os.getenv("AUTO_CREATE_LOCAL_TEMPLATE", "true").lower() == "true",
-    "strict_remote_data": os.getenv("STRICT_REMOTE_DATA", "false").lower() == "true",
-    "public_data_base_url": _raw_http_base,
-    "ws_endpoint_url": _raw_ws_url,
-    "ws_timeout_sec": float(os.getenv("WS_TIMEOUT_SEC", "6.0")),
+    "public_data_base_url": os.getenv("PUBLIC_DATA_BASE_URL", "").strip().rstrip("/"),
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "30")),
-    "is_split_ratio": 0.70,
+    "is_split_ratio": 0.65,
     "min_is_trades": 8,
     "min_oos_trades": 3,
+    "min_oos_profit_factor": float(os.getenv("MIN_OOS_PF", "1.05")),
+    "min_oos_expectancy_r": float(os.getenv("MIN_OOS_EXP_R", "0.02")),
+    "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
     "enable_grid_search": os.getenv("ENABLE_GRID_SEARCH", "true").lower() == "true",
+    "enable_news_blackout": os.getenv("ENABLE_NEWS_BLACKOUT", "true").lower() == "true",
+    "news_before_min": 30,
+    "news_after_min": 45,
     "send_chart_on_signal": os.getenv("SEND_CHART_ON_SIGNAL", "false").lower() == "true",
 }
 
-# Konfigurasi per simbol dikalibrasi terhadap Quote MT5 Broker Headway:
-#   - VOL_100: 7 desimal (~100.4991313 / 100.4991528), spread ~215 poin (0.0000215)
-#   - VOL_88 : 0 desimal (~1066506 / 1066622), spread ~116 poin
-# Pastikan tick_value & contract_size disesuaikan dengan menu Spesifikasi di MT5 Headway Anda.
+_IS_CENT = GLOBAL_CONFIG["account_type"] == "CENT"
+_CENT_SCALE = 0.01 if _IS_CENT else 1.0
+
 SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
-    "VOL_100": {
-        "mt5_symbol": "VOL_100",
-        "ws_symbol": os.getenv("WS_SYMBOL_VOL_100", "R_100"),
-        "digits": int(os.getenv("DIGITS_VOL_100", "7")),
-        "tick_size": float(os.getenv("TICK_SIZE_VOL_100", "0.0000001")),
-        "tick_value": float(os.getenv("TICK_VALUE_VOL_100", "0.01")),
-        "contract_size": float(os.getenv("CONTRACT_SIZE_VOL_100", "1.0")),
-        "calc_mode": os.getenv("CALC_MODE_VOL_100", "FUTURES"),
-        "price_scale": float(os.getenv("SCALE_VOL_100", "1.0")),
-        "price_offset": float(os.getenv("OFFSET_VOL_100", "0.0")),
+    "BTCUSD": {
+        "market_type": "CRYPTO_24_7",
+        "currencies": ("USD",),
+        "digits": 2,
+        "tick_size": 0.01,
+        "tick_value_usd": float(os.getenv("TICK_VAL_BTCUSD", str(0.01 * _CENT_SCALE))),
+        "contract_size": 1.0,
         "lot_min": 0.01,
         "lot_step": 0.01,
         "lot_max": 50.00,
-        "spread_points": int(os.getenv("SPREAD_PTS_VOL_100", "215")),      # 0.0000215 (sesuai MT5 Headway)
-        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_100", "60")),   # 0.0000060
-        "commission_per_lot_usd": float(os.getenv("COMM_VOL_100", "0.0")),
-        "min_stop_ticks": 600,                                             # min jarak SL/TP1 = 0.0000600
-        "max_spread_to_sl_ratio": 0.30,
-        "max_single_bar_jump_pct": 0.005,
-        "synthetic_annual_vol": 0.00022,                                   # range harian ~0.00116
-        "synthetic_seed_price": 100.4991313,
-        "synthetic_seed": 10042,
+        "spread_points": int(os.getenv("SPREAD_PTS_BTCUSD", "3500")),
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_BTCUSD", "800")),
+        "min_stop_ticks": 12000,
+        "max_spread_to_sl_ratio": 0.24,
+        "max_single_bar_jump_pct": 0.10,
+        "kraken_pair": "XBTUSD",
+        "binance_symbol": "BTCUSDT",
+        "okx_inst": "BTC-USDT",
+        "bybit_symbol": "BTCUSDT",
     },
-    "VOL_88": {
-        "mt5_symbol": "VOL_88",
-        "ws_symbol": os.getenv("WS_SYMBOL_VOL_88", "R_75"),
-        "digits": int(os.getenv("DIGITS_VOL_88", "0")),
-        "tick_size": float(os.getenv("TICK_SIZE_VOL_88", "1.0")),
-        "tick_value": float(os.getenv("TICK_VALUE_VOL_88", "0.001")),
-        "contract_size": float(os.getenv("CONTRACT_SIZE_VOL_88", "1.0")),
-        "calc_mode": os.getenv("CALC_MODE_VOL_88", "FUTURES"),
-        "price_scale": float(os.getenv("SCALE_VOL_88", "1.0")),
-        "price_offset": float(os.getenv("OFFSET_VOL_88", "0.0")),
+    "ETHUSD": {
+        "market_type": "CRYPTO_24_7",
+        "currencies": ("USD",),
+        "digits": 2,
+        "tick_size": 0.01,
+        "tick_value_usd": float(os.getenv("TICK_VAL_ETHUSD", str(0.01 * _CENT_SCALE))),
+        "contract_size": 1.0,
         "lot_min": 0.01,
         "lot_step": 0.01,
         "lot_max": 50.00,
-        "spread_points": int(os.getenv("SPREAD_PTS_VOL_88", "116")),      # 116 poin (sesuai MT5 Headway)
-        "slippage_points": int(os.getenv("SLIPPAGE_PTS_VOL_88", "35")),    # 35 poin
-        "commission_per_lot_usd": float(os.getenv("COMM_VOL_88", "0.0")),
-        "min_stop_ticks": 300,                                             # min jarak SL/TP1 = 300 poin
-        "max_spread_to_sl_ratio": 0.28,
-        "max_single_bar_jump_pct": 0.050,
-        "synthetic_annual_vol": 0.13,                                      # range harian ~7,500 poin
-        "synthetic_seed_price": 1066506.0,
-        "synthetic_seed": 88042,
+        "spread_points": int(os.getenv("SPREAD_PTS_ETHUSD", "250")),
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_ETHUSD", "60")),
+        "min_stop_ticks": 800,
+        "max_spread_to_sl_ratio": 0.24,
+        "max_single_bar_jump_pct": 0.12,
+        "kraken_pair": "ETHUSD",
+        "binance_symbol": "ETHUSDT",
+        "okx_inst": "ETH-USDT",
+        "bybit_symbol": "ETHUSDT",
+    },
+    "EURUSD": {
+        "market_type": "FOREX_5D",
+        "currencies": ("USD", "EUR"),
+        "digits": 5,
+        "tick_size": 0.00001,
+        "tick_value_usd": float(os.getenv("TICK_VAL_EURUSD", str(1.0 * _CENT_SCALE))),
+        "contract_size": 1.0,
+        "lot_min": 0.01,
+        "lot_step": 0.01,
+        "lot_max": 50.00,
+        "spread_points": int(os.getenv("SPREAD_PTS_EURUSD", "10")),
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_EURUSD", "3")),
+        "min_stop_ticks": 80,
+        "max_spread_to_sl_ratio": 0.20,
+        "max_single_bar_jump_pct": 0.03,
+        "kraken_pair": "EURUSD",
+        "yahoo_symbol": "EURUSD=X",
+        "swissquote_pair": ("EUR", "USD"),
+    },
+    "XAUUSD": {
+        "market_type": "METALS_5D",
+        "currencies": ("USD",),
+        "digits": 2,
+        "tick_size": 0.01,
+        "tick_value_usd": float(os.getenv("TICK_VAL_XAUUSD", str(1.0 * _CENT_SCALE))),
+        "contract_size": 1.0,
+        "lot_min": 0.01,
+        "lot_step": 0.01,
+        "lot_max": 50.00,
+        "spread_points": int(os.getenv("SPREAD_PTS_XAUUSD", "40")),
+        "slippage_points": int(os.getenv("SLIPPAGE_PTS_XAUUSD", "15")),
+        "min_stop_ticks": 250,
+        "max_spread_to_sl_ratio": 0.20,
+        "max_single_bar_jump_pct": 0.05,
+        "yahoo_symbol": "GC=F",
+        "swissquote_pair": ("XAU", "USD"),
     },
 }
 
@@ -126,38 +152,44 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
         "primary_tf": "M5",
         "context_tf": "M15",
         "macro_tf": "H1",
-        "min_score": 70,
-        "cooldown_minutes": 20,
-        "anti_flip_flop_minutes": 45,
+        "min_score": 73,
+        "cooldown_minutes": 30,
+        "anti_flip_flop_minutes": 65,
         "sl_atr_mult": 1.45,
-        "tp_rr": (1.15, 1.95, 2.85),
-        "min_adx": 18.0,
-        "zscore_entry_cap": 2.25,
-        "entry_zone_atr_mult": 0.35,
-        "entry_zone_max_pct": 0.0045,
+        "max_sl_atr_mult": 2.05,
+        "tp_rr": (1.20, 2.00, 3.00),
+        "min_adx": 18.5,
+        "min_er": 0.24,
+        "zscore_entry_cap": 2.15,
+        "vwap_atr_cap": 2.30,
+        "entry_zone_atr_mult": 0.30,
+        "entry_zone_max_pct": 0.0040,
         "tp_weights": (0.40, 0.35, 0.25),
-        "grid_sl_mults": [1.25, 1.45, 1.70],
-        "grid_tp1_rrs": [1.05, 1.20, 1.40],
-        "grid_min_scores": [68, 72],
+        "grid_sl_mults": [1.30, 1.50, 1.75],
+        "grid_tp1_rrs": [1.10, 1.25, 1.45],
+        "grid_min_scores": [71, 75],
     },
     "SWING": {
         "label": "SWING",
         "primary_tf": "H1",
         "context_tf": "H4",
         "macro_tf": "H4",
-        "min_score": 72,
+        "min_score": 74,
         "cooldown_minutes": 180,
         "anti_flip_flop_minutes": 360,
-        "sl_atr_mult": 2.10,
+        "sl_atr_mult": 2.05,
+        "max_sl_atr_mult": 2.75,
         "tp_rr": (1.50, 2.60, 4.00),
-        "min_adx": 19.0,
-        "zscore_entry_cap": 2.50,
-        "entry_zone_atr_mult": 0.45,
-        "entry_zone_max_pct": 0.0100,
+        "min_adx": 19.5,
+        "min_er": 0.22,
+        "zscore_entry_cap": 2.40,
+        "vwap_atr_cap": 2.60,
+        "entry_zone_atr_mult": 0.40,
+        "entry_zone_max_pct": 0.0090,
         "tp_weights": (0.35, 0.35, 0.30),
-        "grid_sl_mults": [1.80, 2.10, 2.45],
-        "grid_tp1_rrs": [1.35, 1.50, 1.75],
-        "grid_min_scores": [70, 74],
+        "grid_sl_mults": [1.80, 2.05, 2.35],
+        "grid_tp1_rrs": [1.35, 1.55, 1.80],
+        "grid_min_scores": [72, 76],
     },
 }
 
@@ -169,21 +201,15 @@ TIMEFRAME_SECONDS: Dict[str, int] = {
 }
 
 MIN_BARS_REQUIRED: Dict[str, int] = {
-    "M5": 240,
-    "M15": 180,
-    "H1": 180,
-    "H4": 110,
+    "M5": 220,
+    "M15": 160,
+    "H1": 150,
+    "H4": 90,
 }
 
-TEMPLATE_BARS_COUNT: Dict[str, int] = {
-    "M5": 1000,
-    "M15": 700,
-    "H1": 500,
-    "H4": 260,
-}
-
-MAX_STALE_MULTIPLIER: float = 3.5
-MAX_IDENTICAL_BARS: int = 5
+MAX_STALE_MULTIPLIER: float = 4.0
+MAX_WEEKEND_STALE_SEC: float = 60.0 * 3600.0
+MAX_IDENTICAL_BARS: int = 8
 
 
 # ==============================================================================
@@ -196,7 +222,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S UTC",
 )
 logging.Formatter.converter = time.gmtime
-logger = logging.getLogger("synthetic_signal_bot")
+logger = logging.getLogger("quant_signal_bot")
 
 
 @dataclass
@@ -254,18 +280,41 @@ def forensic_audit_log(entry: AuditEntry) -> None:
 
 
 # ==============================================================================
-# 3. UTILITAS WAKTU, PRESISI HARGA, & KALKULASI LOT MT5 HEADWAY
+# 3. UTILITAS WAKTU MARKET, SESI LIKUIDITAS, PRESISI HARGA & LOT
 # ==============================================================================
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def is_market_open(market_type: str, now_dt: Optional[datetime] = None) -> Tuple[bool, str]:
+    if market_type == "CRYPTO_24_7":
+        return True, "OPEN_24_7"
+    dt = now_dt or utc_now()
+    wd = dt.weekday()
+    hm = (dt.hour, dt.minute)
+    if wd == 5:
+        return False, "WEEKEND_CLOSED_SAT"
+    if wd == 4 and hm >= (21, 55):
+        return False, "WEEKEND_CLOSED_FRI"
+    if wd == 6 and hm < (22, 5):
+        return False, "WEEKEND_CLOSED_SUN"
+    return True, "MARKET_OPEN"
+
+
+def is_rollover_illiquid_window(market_type: str, mode: str, now_dt: Optional[datetime] = None) -> bool:
+    if market_type == "CRYPTO_24_7" or mode != "SCALP":
+        return False
+    dt = now_dt or utc_now()
+    # Jendela rollover bank 21:00 - 00:30 UTC: spread melebar dan whipsaw tinggi untuk scalping FX/Gold
+    return dt.hour >= 21 or (dt.hour == 0 and dt.minute < 30)
+
+
 def round_to_tick(price: float, tick_size: float, digits: int) -> float:
     if not math.isfinite(price) or tick_size <= 0:
         raise ValueError(f"Invalid price/tick_size: price={price}, tick_size={tick_size}")
-    d_price = Decimal(f"{price:.12f}")
-    d_tick = Decimal(f"{tick_size:.12f}".rstrip("0").rstrip(".") or "1")
+    d_price = Decimal(f"{price:.10f}")
+    d_tick = Decimal(f"{tick_size:.10f}".rstrip("0").rstrip(".") or "1")
     ticks = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     snapped = ticks * d_tick
     fmt = Decimal("1." + ("0" * digits)) if digits > 0 else Decimal("1")
@@ -297,31 +346,27 @@ def calculate_lot_and_risk(
     risk_pct: float,
 ) -> Tuple[float, float, float]:
     tick_size = float(sym_cfg["tick_size"])
-    tick_value = float(sym_cfg["tick_value"])
+    tick_val_usd = float(sym_cfg["tick_value_usd"])
     contract_size = float(sym_cfg["contract_size"])
-    calc_mode = str(sym_cfg.get("calc_mode", "FUTURES")).upper()
 
     stop_dist = abs(entry_price - sl_price)
-    if stop_dist <= EPS or tick_size <= EPS or tick_value <= EPS:
+    if stop_dist <= EPS or tick_size <= EPS or tick_val_usd <= EPS:
         return float(sym_cfg["lot_min"]), 0.0, 0.0
 
     stop_ticks = stop_dist / tick_size
-    if calc_mode == "FUTURES":
-        risk_per_lot = stop_ticks * tick_value * contract_size
-    else:
-        risk_per_lot = stop_dist * contract_size * (tick_value / max(tick_size, EPS))
+    risk_per_lot_usd = stop_ticks * tick_val_usd * contract_size
 
     target_risk_usd = max(0.0, balance_usd * (risk_pct / 100.0))
-    raw_lot = target_risk_usd / max(risk_per_lot, EPS)
+    raw_lot = target_risk_usd / max(risk_per_lot_usd, EPS)
     lot = quantize_lot(
         raw_lot,
         float(sym_cfg["lot_min"]),
         float(sym_cfg["lot_step"]),
         float(sym_cfg["lot_max"]),
     )
-    actual_risk_usd = lot * risk_per_lot
+    actual_risk_usd = lot * risk_per_lot_usd
     actual_risk_pct = (actual_risk_usd / max(balance_usd, EPS)) * 100.0
-    return lot, round(actual_risk_usd, 2), round(actual_risk_pct, 2)
+    return lot, round(actual_risk_usd, 3), round(actual_risk_pct, 2)
 
 
 def validate_price_order(
@@ -342,16 +387,16 @@ def validate_price_order(
         if not (sl < entry < tp1 < tp2 < tp3):
             return False, f"ORDER_BROKEN_BUY: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
         if (entry - sl) < min_stop_dist - tol:
-            return False, f"SL_TOO_TIGHT_BUY: dist={entry - sl:.8f} < min={min_stop_dist:.8f}"
+            return False, f"SL_TOO_TIGHT_BUY: dist={entry - sl:.6f} < min={min_stop_dist:.6f}"
         if (tp1 - entry) < min_stop_dist - tol:
-            return False, f"TP1_TOO_TIGHT_BUY: dist={tp1 - entry:.8f} < min={min_stop_dist:.8f}"
+            return False, f"TP1_TOO_TIGHT_BUY: dist={tp1 - entry:.6f} < min={min_stop_dist:.6f}"
     elif direction == "SELL":
         if not (sl > entry > tp1 > tp2 > tp3):
             return False, f"ORDER_BROKEN_SELL: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
         if (sl - entry) < min_stop_dist - tol:
-            return False, f"SL_TOO_TIGHT_SELL: dist={sl - entry:.8f} < min={min_stop_dist:.8f}"
+            return False, f"SL_TOO_TIGHT_SELL: dist={sl - entry:.6f} < min={min_stop_dist:.6f}"
         if (entry - tp1) < min_stop_dist - tol:
-            return False, f"TP1_TOO_TIGHT_SELL: dist={entry - tp1:.8f} < min={min_stop_dist:.8f}"
+            return False, f"TP1_TOO_TIGHT_SELL: dist={entry - tp1:.6f} < min={min_stop_dist:.6f}"
     else:
         return False, f"UNKNOWN_DIRECTION:{direction}"
 
@@ -461,6 +506,22 @@ class SignalDatabase:
             (f"{today_prefix}%",),
         ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def has_recent_correlated_signal(self, group_symbols: Tuple[str, ...], direction: str, window_min: int = 90) -> bool:
+        cutoff = (utc_now().timestamp() - window_min * 60)
+        placeholders = ",".join("?" for _ in group_symbols)
+        rows = self.conn.execute(
+            f"SELECT symbol, direction, created_at FROM signals WHERE symbol IN ({placeholders}) ORDER BY id DESC LIMIT 12",
+            group_symbols,
+        ).fetchall()
+        for r in rows:
+            try:
+                dt = datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
+                if dt.timestamp() >= cutoff and str(r["direction"]) == direction:
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def get_cooldown_info(self, symbol: str, mode: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -575,7 +636,7 @@ class SignalDatabase:
             rows,
         )
         self.conn.execute(
-            "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1500)"
+            "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 2500)"
         )
         self.conn.commit()
 
@@ -584,207 +645,248 @@ class SignalDatabase:
 
 
 # ==============================================================================
-# 5. SUMBER DATA PUBLIK TANPA API KEY, FAILOVER, & SANITASI DATA
+# 5. KALENDER BERITA MAKRO & SUMBER DATA PUBLIK MULTI-FAILOVER (NO API KEY)
 # ==============================================================================
 
-def _parse_raw_ohlcv_payload(raw_text: str, source_hint: str) -> Optional[pd.DataFrame]:
-    text = raw_text.strip()
-    if not text:
-        return None
-    try:
-        if text.startswith("{") or text.startswith("[") or source_hint.lower().endswith(".json"):
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                for key in ("data", "candles", "ohlcv", "bars", "result"):
-                    if key in parsed and isinstance(parsed[key], list):
-                        parsed = parsed[key]
-                        break
-            if isinstance(parsed, list) and len(parsed) > 0:
-                return pd.DataFrame(parsed)
-            return None
-        from io import StringIO
-        return pd.read_csv(StringIO(text))
-    except Exception:
-        return None
-
-
-def _fetch_http_public_feed(url: str, timeout_sec: float) -> Optional[pd.DataFrame]:
-    if not url.lower().startswith(("http://", "https://")):
-        return None
+def _http_get_json(url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 12.0) -> Optional[Any]:
     backoff = 1.0
     for _ in range(3):
         try:
             resp = requests.get(
                 url,
-                timeout=timeout_sec,
-                headers={"User-Agent": "SyntheticSignalBot/1.0 (+GitHubActions)"},
+                params=params,
+                timeout=timeout,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/2.0)"},
             )
             if resp.status_code == 200:
-                df = _parse_raw_ohlcv_payload(resp.text, url)
-                if df is not None and not df.empty:
-                    return df
-                return None
-            if resp.status_code in (429, 500, 502, 503, 504, 520, 522, 524):
+                return resp.json()
+            if resp.status_code in (429, 500, 502, 503, 504):
                 time.sleep(backoff)
                 backoff *= 2.0
                 continue
             return None
-        except requests.RequestException:
+        except (requests.RequestException, ValueError):
             time.sleep(backoff)
             backoff *= 2.0
     return None
 
 
-def _fetch_public_websocket_candles(
-    ws_url: str,
-    ws_symbol: str,
-    tf: str,
-    count: int,
-    tick_size: float,
-    timeout_sec: float,
-) -> Optional[pd.DataFrame]:
-    """
-    Opsional failover WebSocket publik (tanpa API key).
-    Error seperti Cloudflare 520 / timeout / handshake ditangani aman tanpa exit 1.
-    """
-    if not ws_url or websocket is None:
+def fetch_high_impact_events(db: SignalDatabase, auditor: ForensicAuditor) -> List[Dict[str, Any]]:
+    """Mengambil kalender berita High-Impact mingguan (di-cache 4 jam di SQLite)."""
+    if not GLOBAL_CONFIG["enable_news_blackout"]:
+        return []
+
+    cached_at = db.get_state("ff_calendar_cached_at")
+    cached_json = db.get_state("ff_calendar_cache_json")
+    now = utc_now()
+
+    if cached_at and cached_json:
+        try:
+            prev_dt = datetime.fromisoformat(cached_at.replace("Z", "+00:00"))
+            if (now - prev_dt).total_seconds() < 4 * 3600:
+                return json.loads(cached_json)
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+    raw = _http_get_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=8.0)
+    if isinstance(raw, list):
+        filtered: List[Dict[str, Any]] = []
+        for ev in raw:
+            if str(ev.get("impact", "")).strip() == "High" and str(ev.get("country", "")).strip() in ("USD", "EUR"):
+                dt_str = str(ev.get("date", "")).strip()
+                try:
+                    ev_utc = datetime.fromisoformat(dt_str).astimezone(timezone.utc)
+                    filtered.append(
+                        {
+                            "title": str(ev.get("title", "Macro Event")),
+                            "country": str(ev.get("country", "")),
+                            "utc": ev_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        }
+                    )
+                except ValueError:
+                    continue
+        db.set_state("ff_calendar_cache_json", json.dumps(filtered))
+        db.set_state("ff_calendar_cached_at", now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return filtered
+
+    auditor.log("MACRO_CALENDAR", "ALL", "ALL", "ALL", "WARN", "Economic calendar unavailable; continuing without blackout")
+    return json.loads(cached_json) if cached_json else []
+
+
+def check_news_blackout(
+    currencies: Tuple[str, ...],
+    events: List[Dict[str, Any]],
+) -> Tuple[bool, str]:
+    if not events:
+        return False, "OK"
+    now = utc_now()
+    before_sec = GLOBAL_CONFIG["news_before_min"] * 60.0
+    after_sec = GLOBAL_CONFIG["news_after_min"] * 60.0
+
+    for ev in events:
+        if ev.get("country") not in currencies:
+            continue
+        try:
+            ev_dt = datetime.fromisoformat(str(ev["utc"]).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        delta = (now - ev_dt).total_seconds()  # negatif = sebelum rilis, positif = sesudah rilis
+        if -before_sec <= delta <= after_sec:
+            return True, f"NEWS_BLACKOUT ({ev['country']} {ev['title']})"
+    return False, "OK"
+
+
+def _fetch_kraken_ohlc(pair: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
+    interval_map = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
+    data = _http_get_json(
+        "https://api.kraken.com/0/public/OHLC",
+        params={"pair": pair, "interval": interval_map[tf]},
+        timeout=timeout,
+    )
+    if not data or data.get("error"):
         return None
-    granularity = TIMEFRAME_SECONDS[tf]
-    ws = None
+    res = data.get("result") or {}
+    rows = None
+    for k, v in res.items():
+        if k != "last" and isinstance(v, list):
+            rows = v
+            break
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["epoch", "open", "high", "low", "close", "vwap", "volume", "count"])
+    df["timestamp"] = pd.to_datetime(pd.to_numeric(df["epoch"], errors="coerce"), unit="s", utc=True)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+def _fetch_binance_vision_klines(symbol: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
+    iv_map = {"M5": "5m", "M15": "15m", "H1": "1h", "H4": "4h"}
+    rows = _http_get_json(
+        "https://data-api.binance.vision/api/v3/klines",
+        params={"symbol": symbol, "interval": iv_map[tf], "limit": 1000},
+        timeout=timeout,
+    )
+    if not isinstance(rows, list) or not rows:
+        return None
+    df = pd.DataFrame(rows).iloc[:, :6]
+    df.columns = ["open_ms", "open", "high", "low", "close", "volume"]
+    df["timestamp"] = pd.to_datetime(pd.to_numeric(df["open_ms"], errors="coerce"), unit="ms", utc=True)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+def _fetch_okx_candles(inst_id: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
+    iv_map = {"M5": "5m", "M15": "15m", "H1": "1H", "H4": "4H"}
+    data = _http_get_json(
+        "https://www.okx.com/api/v5/market/candles",
+        params={"instId": inst_id, "bar": iv_map[tf], "limit": 300},
+        timeout=timeout,
+    )
+    if not data or str(data.get("code")) != "0":
+        return None
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows:
+        return None
+    df = pd.DataFrame(rows).iloc[:, :6]
+    df.columns = ["ts_ms", "open", "high", "low", "close", "volume"]
+    df["timestamp"] = pd.to_datetime(pd.to_numeric(df["ts_ms"], errors="coerce"), unit="ms", utc=True)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+def _fetch_bybit_klines(symbol: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
+    iv_map = {"M5": "5", "M15": "15", "H1": "60", "H4": "240"}
+    data = _http_get_json(
+        "https://api.bybit.com/v5/market/kline",
+        params={"category": "spot", "symbol": symbol, "interval": iv_map[tf], "limit": 1000},
+        timeout=timeout,
+    )
+    if not data or data.get("retCode") != 0:
+        return None
+    rows = (data.get("result") or {}).get("list")
+    if not isinstance(rows, list) or not rows:
+        return None
+    df = pd.DataFrame(rows).iloc[:, :6]
+    df.columns = ["ts_ms", "open", "high", "low", "close", "volume"]
+    df["timestamp"] = pd.to_datetime(pd.to_numeric(df["ts_ms"], errors="coerce"), unit="ms", utc=True)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
+
+
+def _fetch_yahoo_chart_ohlcv(yahoo_sym: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
+    cfg_map = {
+        "M5": ("5m", "5d"),
+        "M15": ("15m", "1mo"),
+        "H1": ("1h", "1mo"),
+        "H4": ("1h", "3mo"),
+    }
+    iv, rng = cfg_map[tf]
+    data = _http_get_json(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_sym}",
+        params={"interval": iv, "range": rng},
+        timeout=timeout,
+    )
+    if not data:
+        return None
     try:
-        ws = websocket.create_connection(ws_url, timeout=timeout_sec)
-        req_payload = {
-            "ticks_history": ws_symbol,
-            "adjust_start_time": 1,
-            "count": min(max(count, 250), 1000),
-            "end": "latest",
-            "granularity": granularity,
-            "style": "candles",
-        }
-        ws.send(json.dumps(req_payload))
-        raw = ws.recv()
-        data = json.loads(raw)
-        if "error" in data:
-            return None
-        candles = data.get("candles")
-        if not candles or not isinstance(candles, list):
-            return None
-        df = pd.DataFrame(candles)
-        if "epoch" in df.columns:
-            df["timestamp"] = pd.to_datetime(df["epoch"], unit="s", utc=True)
-        if "tick_volume" not in df.columns and "volume" not in df.columns:
-            h_col = pd.to_numeric(df["high"], errors="coerce")
-            l_col = pd.to_numeric(df["low"], errors="coerce")
-            df["tick_volume"] = (((h_col - l_col).abs().fillna(0.0) / max(tick_size, EPS)) + 50.0).round(0)
+        res = data["chart"]["result"][0]
+        ts_list = res["timestamp"]
+        q = res["indicators"]["quote"][0]
+        df = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(ts_list, unit="s", utc=True),
+                "open": q["open"],
+                "high": q["high"],
+                "low": q["low"],
+                "close": q["close"],
+                "volume": q.get("volume", [0] * len(ts_list)),
+            }
+        ).dropna(subset=["timestamp", "open", "high", "low", "close"])
+
+        if tf == "H4":
+            df = (
+                df.set_index("timestamp")
+                .resample("4h", label="left", closed="left")
+                .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+                .dropna(subset=["open", "high", "low", "close"])
+                .reset_index()
+            )
         return df
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _fetch_swissquote_bbo(base: str, quote: str, timeout: float) -> Optional[Tuple[float, float]]:
+    data = _http_get_json(
+        f"https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{base}/{quote}",
+        timeout=timeout,
+    )
+    if not isinstance(data, list) or not data:
+        return None
+    for item in data:
+        for p in item.get("spreadProfilePrices") or []:
+            bid = p.get("bid")
+            ask = p.get("ask")
+            if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and bid > 0 and ask >= bid:
+                return float(bid), float(ask)
+    return None
+
+
+def _fetch_custom_http_feed(url: str, timeout: float) -> Optional[pd.DataFrame]:
+    if not url.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        resp = requests.get(url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/2.0"})
+        if resp.status_code != 200:
+            return None
+        txt = resp.text.strip()
+        if txt.startswith("{") or txt.startswith("["):
+            parsed = json.loads(txt)
+            if isinstance(parsed, dict):
+                for key in ("data", "candles", "ohlcv", "bars"):
+                    if key in parsed and isinstance(parsed[key], list):
+                        parsed = parsed[key]
+                        break
+            return pd.DataFrame(parsed) if isinstance(parsed, list) else None
+        return pd.read_csv(StringIO(txt))
     except Exception:
         return None
-    finally:
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
-
-def generate_coherent_ohlcv_templates(
-    symbol: str,
-    sym_cfg: Dict[str, Any],
-    data_dir: Path,
-    auditor: ForensicAuditor,
-) -> Dict[str, pd.DataFrame]:
-    """
-    Membangkitkan 1 deret dasar M5 koheren lalu melakukan resampling menjadi M15, H1, dan H4
-    sesuai presisi dan profil volatilitas masing-masing simbol MT5 Headway.
-    """
-    data_dir.mkdir(parents=True, exist_ok=True)
-    total_m5_bars = max(TEMPLATE_BARS_COUNT["H4"] * 48 + 96, TEMPLATE_BARS_COUNT["M5"])
-    tf_m5_sec = TIMEFRAME_SECONDS["M5"]
-    now_epoch = int(utc_now().timestamp())
-    last_closed_m5 = ((now_epoch // tf_m5_sec) - 1) * tf_m5_sec
-    start_m5 = last_closed_m5 - (total_m5_bars - 1) * tf_m5_sec
-    epochs = np.arange(start_m5, last_closed_m5 + tf_m5_sec, tf_m5_sec, dtype=np.int64)
-
-    rng = np.random.default_rng(int(sym_cfg["synthetic_seed"]))
-    annual_vol = float(sym_cfg["synthetic_annual_vol"])
-    dt_years = tf_m5_sec / (365.0 * 24.0 * 3600.0)
-    base_sigma = annual_vol * math.sqrt(dt_years)
-
-    returns = np.zeros(len(epochs), dtype=np.float64)
-    idx = 0
-    while idx < len(epochs):
-        seg_len = int(rng.integers(120, 260))
-        end_seg = min(len(epochs), idx + seg_len)
-        drift_unit = base_sigma * 0.16
-        drift = float(rng.choice([-drift_unit, -drift_unit * 0.5, 0.0, drift_unit * 0.5, drift_unit], p=[0.20, 0.18, 0.24, 0.18, 0.20]))
-        vol_mult = float(rng.uniform(0.80, 1.25))
-        returns[idx:end_seg] = rng.normal(drift, base_sigma * vol_mult, size=end_seg - idx)
-        idx = end_seg
-
-    seed_price = float(sym_cfg["synthetic_seed_price"])
-    closes = seed_price * np.exp(np.cumsum(returns))
-    opens = np.empty_like(closes)
-    opens[0] = seed_price
-    opens[1:] = closes[:-1]
-
-    wick_up = np.abs(rng.normal(0.0, base_sigma * 0.55, size=len(epochs))) * np.maximum(opens, closes)
-    wick_dn = np.abs(rng.normal(0.0, base_sigma * 0.55, size=len(epochs))) * np.minimum(opens, closes)
-    highs = np.maximum(opens, closes) + wick_up
-    lows = np.maximum(float(sym_cfg["tick_size"]) * 50.0, np.minimum(opens, closes) - wick_dn)
-    vols = np.maximum(40, np.round(160.0 + np.abs(returns / max(base_sigma, EPS)) * 200.0 + rng.uniform(0, 80, size=len(epochs))))
-
-    base_df = pd.DataFrame(
-        {
-            "timestamp": pd.to_datetime(epochs, unit="s", utc=True),
-            "open": opens,
-            "high": highs,
-            "low": lows,
-            "close": closes,
-            "tick_volume": vols.astype(int),
-        }
-    ).set_index("timestamp")
-
-    resample_rules = {"M5": "5min", "M15": "15min", "H1": "1h", "H4": "4h"}
-    digits = int(sym_cfg["digits"])
-    tick_size = float(sym_cfg["tick_size"])
-    out_frames: Dict[str, pd.DataFrame] = {}
-
-    for tf, rule in resample_rules.items():
-        if tf == "M5":
-            tf_df = base_df.copy()
-        else:
-            tf_df = base_df.resample(rule, label="left", closed="left").agg(
-                {
-                    "open": "first",
-                    "high": "max",
-                    "low": "min",
-                    "close": "last",
-                    "tick_volume": "sum",
-                }
-            ).dropna()
-            tf_sec = TIMEFRAME_SECONDS[tf]
-            expected_last_closed = ((now_epoch // tf_sec) - 1) * tf_sec
-            tf_df = tf_df[tf_df.index <= pd.to_datetime(expected_last_closed, unit="s", utc=True)]
-
-        tf_df = tf_df.tail(TEMPLATE_BARS_COUNT[tf]).reset_index()
-        for col in ("open", "high", "low", "close"):
-            tf_df[col] = tf_df[col].apply(lambda v: round_to_tick(float(v), tick_size, digits))
-        tf_df["timestamp"] = tf_df["timestamp"].dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        csv_path = data_dir / f"{symbol}_{tf}.csv"
-        tf_df.to_csv(csv_path, index=False)
-        out_frames[tf] = tf_df
-        auditor.log(
-            "DATA_BOOTSTRAP",
-            symbol,
-            "ALL",
-            tf,
-            "TEMPLATE_CREATED",
-            "Generated coherent MTF local OHLCV template CSV",
-            {"path": str(csv_path), "bars": len(tf_df)},
-        )
-
-    return out_frames
 
 
 def sanitize_and_validate_ohlcv(
@@ -792,7 +894,9 @@ def sanitize_and_validate_ohlcv(
     symbol: str,
     tf: str,
     sym_cfg: Dict[str, Any],
+    market_open: bool,
     auditor: ForensicAuditor,
+    basis_offset: float = 0.0,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     if raw_df is None or raw_df.empty:
         return None, "EMPTY_DATAFRAME"
@@ -800,30 +904,31 @@ def sanitize_and_validate_ohlcv(
     df = raw_df.copy()
     df.columns = [str(c).strip().lower() for c in df.columns]
 
-    ts_col = None
-    for cand in ("timestamp", "time", "datetime", "date", "epoch"):
-        if cand in df.columns:
-            ts_col = cand
-            break
-    if ts_col is None:
-        return None, "MISSING_TIMESTAMP_COLUMN"
-
-    if ts_col == "epoch" or pd.api.types.is_numeric_dtype(df[ts_col]):
-        num_ts = pd.to_numeric(df[ts_col], errors="coerce")
-        unit = "ms" if num_ts.dropna().median() > 1e11 else "s"
-        df["timestamp"] = pd.to_datetime(num_ts, unit=unit, utc=True, errors="coerce")
+    if "timestamp" not in df.columns:
+        for cand in ("time", "datetime", "date", "epoch"):
+            if cand in df.columns:
+                if cand == "epoch" or pd.api.types.is_numeric_dtype(df[cand]):
+                    num_ts = pd.to_numeric(df[cand], errors="coerce")
+                    unit = "ms" if num_ts.dropna().median() > 1e11 else "s"
+                    df["timestamp"] = pd.to_datetime(num_ts, unit=unit, utc=True, errors="coerce")
+                else:
+                    df["timestamp"] = pd.to_datetime(df[cand], utc=True, errors="coerce")
+                break
     else:
-        df["timestamp"] = pd.to_datetime(df[ts_col], utc=True, errors="coerce")
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+
+    if "timestamp" not in df.columns:
+        return None, "MISSING_TIMESTAMP_COLUMN"
 
     for col in ("open", "high", "low", "close"):
         if col not in df.columns:
             return None, f"MISSING_COLUMN_{col.upper()}"
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    if "tick_volume" in df.columns:
-        df["volume"] = pd.to_numeric(df["tick_volume"], errors="coerce")
-    elif "volume" in df.columns:
+    if "volume" in df.columns:
         df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
+    elif "tick_volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["tick_volume"], errors="coerce")
     else:
         df["volume"] = np.nan
 
@@ -839,10 +944,9 @@ def sanitize_and_validate_ohlcv(
     if len(df) < MIN_BARS_REQUIRED[tf]:
         return None, f"INSUFFICIENT_BARS ({len(df)} < {MIN_BARS_REQUIRED[tf]})"
 
-    scale = float(sym_cfg["price_scale"])
-    offset = float(sym_cfg["price_offset"])
-    for col in ("open", "high", "low", "close"):
-        df[col] = df[col] * scale + offset
+    if abs(basis_offset) > EPS:
+        for col in ("open", "high", "low", "close"):
+            df[col] = df[col] + basis_offset
 
     df["high"] = np.maximum(df["high"], np.maximum(df["open"], df["close"]))
     df["low"] = np.minimum(df["low"], np.minimum(df["open"], df["close"]))
@@ -864,7 +968,7 @@ def sanitize_and_validate_ohlcv(
     latest_jump = float(returns.iloc[-1])
     latest_range = float(bar_ranges.iloc[-1])
     if latest_jump > max_jump and latest_range > 8.5 * med_atr:
-        return None, f"ANOMALY_SPIKE_LATEST (jump={latest_jump:.4f}, range={latest_range:.8f})"
+        return None, f"ANOMALY_SPIKE_LATEST (jump={latest_jump:.4f}, range={latest_range:.6f})"
 
     spike_mask = (returns > max_jump) & (bar_ranges > 9.0 * med_atr)
     spike_count = int(spike_mask.iloc[:-1].sum())
@@ -880,7 +984,7 @@ def sanitize_and_validate_ohlcv(
     tf_sec = TIMEFRAME_SECONDS[tf]
     last_ts = df["timestamp"].iloc[-1].to_pydatetime()
     age_sec = (utc_now() - last_ts).total_seconds()
-    max_stale_sec = tf_sec * MAX_STALE_MULTIPLIER + 120.0
+    max_stale_sec = (tf_sec * MAX_STALE_MULTIPLIER + 180.0) if market_open else MAX_WEEKEND_STALE_SEC
     if age_sec > max_stale_sec:
         return None, f"STALE_TIMESTAMP (age={int(age_sec)}s > max={int(max_stale_sec)}s)"
 
@@ -907,105 +1011,129 @@ def fetch_symbol_timeframes_with_failover(
     symbol: str,
     needed_tfs: List[str],
     sym_cfg: Dict[str, Any],
+    market_open: bool,
     auditor: ForensicAuditor,
-) -> Tuple[Optional[Dict[str, pd.DataFrame]], Dict[str, str], List[str]]:
+) -> Tuple[Optional[Dict[str, pd.DataFrame]], Dict[str, str], Optional[Tuple[float, float]], List[str]]:
+    timeout = float(GLOBAL_CONFIG["http_timeout_sec"])
     frames: Dict[str, pd.DataFrame] = {}
     sources: Dict[str, str] = {}
     outages: List[str] = []
 
-    data_dir = Path(GLOBAL_CONFIG["data_dir"])
-    template_bundle: Optional[Dict[str, pd.DataFrame]] = None
+    live_bbo: Optional[Tuple[float, float]] = None
+    if "swissquote_pair" in sym_cfg:
+        base_c, quote_c = sym_cfg["swissquote_pair"]
+        live_bbo = _fetch_swissquote_bbo(base_c, quote_c, timeout=8.0)
 
     for tf in needed_tfs:
-        candidates: List[Tuple[str, str]] = []
-        specific_url = os.getenv(f"DATA_URL_{symbol}_{tf}", "").strip()
-        if specific_url:
-            candidates.append(("HTTP_ENV_URL", specific_url))
-
-        base_url = GLOBAL_CONFIG["public_data_base_url"]
-        if base_url:
-            candidates.append(("HTTP_BASE_CSV", f"{base_url}/{symbol}_{tf}.csv"))
-            candidates.append(("HTTP_BASE_JSON", f"{base_url}/{symbol}_{tf}.json"))
-
         failure_reasons: List[str] = []
         loaded_df: Optional[pd.DataFrame] = None
         loaded_src = "NONE"
 
-        for src_name, url in candidates:
-            raw_df = _fetch_http_public_feed(url, GLOBAL_CONFIG["http_timeout_sec"])
+        env_url = os.getenv(f"DATA_URL_{symbol}_{tf}", "").strip()
+        if not env_url and GLOBAL_CONFIG["public_data_base_url"]:
+            env_url = f"{GLOBAL_CONFIG['public_data_base_url']}/{symbol}_{tf}.csv"
+        if env_url:
+            raw_df = _fetch_custom_http_feed(env_url, timeout)
             if raw_df is not None:
-                clean_df, reason = sanitize_and_validate_ohlcv(raw_df, symbol, tf, sym_cfg, auditor)
+                clean_df, reason = sanitize_and_validate_ohlcv(raw_df, symbol, tf, sym_cfg, market_open, auditor)
                 if clean_df is not None:
-                    loaded_df, loaded_src = clean_df, src_name
-                    break
-                failure_reasons.append(f"{src_name}:{reason}")
-            else:
-                failure_reasons.append(f"{src_name}:FETCH_FAILED")
-
-        if loaded_df is None and GLOBAL_CONFIG["ws_endpoint_url"]:
-            ws_raw = _fetch_public_websocket_candles(
-                GLOBAL_CONFIG["ws_endpoint_url"],
-                str(sym_cfg["ws_symbol"]),
-                tf,
-                MIN_BARS_REQUIRED[tf] + 200,
-                float(sym_cfg["tick_size"]),
-                GLOBAL_CONFIG["ws_timeout_sec"],
-            )
-            if ws_raw is not None:
-                clean_df, reason = sanitize_and_validate_ohlcv(ws_raw, symbol, tf, sym_cfg, auditor)
-                if clean_df is not None:
-                    loaded_df, loaded_src = clean_df, "PUBLIC_WS"
+                    loaded_df, loaded_src = clean_df, "HTTP_CUSTOM"
                 else:
-                    failure_reasons.append(f"PUBLIC_WS:{reason}")
-            else:
-                failure_reasons.append("PUBLIC_WS:WS_FAILED_OR_520")
-
-        if loaded_df is None and not GLOBAL_CONFIG["strict_remote_data"]:
-            csv_path = data_dir / f"{symbol}_{tf}.csv"
-            json_path = data_dir / f"{symbol}_{tf}.json"
-            local_df: Optional[pd.DataFrame] = None
-            local_src = ""
-
-            if csv_path.exists():
-                try:
-                    local_df = pd.read_csv(csv_path)
-                    local_src = "LOCAL_CSV"
-                except Exception as exc:
-                    failure_reasons.append(f"LOCAL_CSV:READ_ERR({exc})")
-            elif json_path.exists():
-                try:
-                    local_df = _parse_raw_ohlcv_payload(json_path.read_text(encoding="utf-8"), str(json_path))
-                    local_src = "LOCAL_JSON"
-                except Exception as exc:
-                    failure_reasons.append(f"LOCAL_JSON:READ_ERR({exc})")
-            elif GLOBAL_CONFIG["auto_create_local_template"]:
-                if template_bundle is None:
-                    template_bundle = generate_coherent_ohlcv_templates(symbol, sym_cfg, data_dir, auditor)
-                local_df = template_bundle.get(tf)
-                local_src = "TEMPLATE_LOCAL"
-
-            if local_df is not None:
-                clean_df, reason = sanitize_and_validate_ohlcv(local_df, symbol, tf, sym_cfg, auditor)
-                if clean_df is not None:
-                    loaded_df, loaded_src = clean_df, local_src
-                else:
-                    failure_reasons.append(f"{local_src}:{reason}")
+                    failure_reasons.append(f"HTTP_CUSTOM:{reason}")
 
         if loaded_df is None:
-            reason_str = "; ".join(failure_reasons) if failure_reasons else "NO_DATA_SOURCE_AVAILABLE"
+            providers: List[Tuple[str, Any]] = []
+            if sym_cfg["market_type"] == "CRYPTO_24_7":
+                providers = [
+                    ("KRAKEN", lambda: _fetch_kraken_ohlc(sym_cfg["kraken_pair"], tf, timeout)),
+                    ("BINANCE_VISION", lambda: _fetch_binance_vision_klines(sym_cfg["binance_symbol"], tf, timeout)),
+                    ("OKX", lambda: _fetch_okx_candles(sym_cfg["okx_inst"], tf, timeout)),
+                    ("BYBIT", lambda: _fetch_bybit_klines(sym_cfg["bybit_symbol"], tf, timeout)),
+                ]
+            elif symbol == "EURUSD":
+                providers = [
+                    ("KRAKEN_FX", lambda: _fetch_kraken_ohlc(sym_cfg["kraken_pair"], tf, timeout)),
+                    ("YAHOO_FX", lambda: _fetch_yahoo_chart_ohlcv(sym_cfg["yahoo_symbol"], tf, timeout)),
+                ]
+            elif symbol == "XAUUSD":
+                providers = [
+                    ("YAHOO_GOLD_SPOT_ADJ", lambda: _fetch_yahoo_chart_ohlcv(sym_cfg["yahoo_symbol"], tf, timeout)),
+                ]
+
+            for prov_name, fetcher in providers:
+                raw_df = fetcher()
+                if raw_df is None:
+                    failure_reasons.append(f"{prov_name}:FETCH_FAILED")
+                    continue
+
+                basis_adj = 0.0
+                if prov_name == "YAHOO_GOLD_SPOT_ADJ" and live_bbo is not None and not raw_df.empty:
+                    spot_mid = (live_bbo[0] + live_bbo[1]) * 0.5
+                    last_gc = float(pd.to_numeric(raw_df["close"], errors="coerce").dropna().iloc[-1])
+                    diff = spot_mid - last_gc
+                    if abs(diff) <= 120.0:
+                        basis_adj = diff
+
+                clean_df, reason = sanitize_and_validate_ohlcv(
+                    raw_df, symbol, tf, sym_cfg, market_open, auditor, basis_offset=basis_adj
+                )
+                if clean_df is not None:
+                    loaded_df, loaded_src = clean_df, prov_name
+                    break
+                failure_reasons.append(f"{prov_name}:{reason}")
+
+        if loaded_df is None:
+            csv_path = Path(GLOBAL_CONFIG["data_dir"]) / f"{symbol}_{tf}.csv"
+            if csv_path.exists():
+                try:
+                    raw_local = pd.read_csv(csv_path)
+                    clean_df, reason = sanitize_and_validate_ohlcv(raw_local, symbol, tf, sym_cfg, market_open, auditor)
+                    if clean_df is not None:
+                        loaded_df, loaded_src = clean_df, "LOCAL_CSV"
+                    else:
+                        failure_reasons.append(f"LOCAL_CSV:{reason}")
+                except Exception as exc:
+                    failure_reasons.append(f"LOCAL_CSV:ERR({exc})")
+
+        if loaded_df is None:
+            reason_str = "; ".join(failure_reasons) if failure_reasons else "NO_SOURCE_AVAILABLE"
             outages.append(f"{symbol}_{tf}: {reason_str}")
             auditor.log("DATA_FEED", symbol, "ALL", tf, "DATA_OUTAGE", reason_str)
-            return None, sources, outages
+            return None, sources, live_bbo, outages
 
         frames[tf] = loaded_df
         sources[tf] = loaded_src
 
-    return frames, sources, outages
+    return frames, sources, live_bbo, outages
 
 
 # ==============================================================================
-# 6. INDIKATOR KUANTITATIF, STRUKTUR PASAR, WICK FILTER & REGIME
+# 6. FITUR KUANTITATIF ORTHOGONAL, STRUKTUR PASAR, WICK & REGIME
 # ==============================================================================
+
+def _rolling_ols_tstat(series: pd.Series, window: int = 20) -> pd.Series:
+    vals = series.to_numpy(dtype=np.float64)
+    n = len(vals)
+    tstats = np.zeros(n, dtype=np.float64)
+    if n < window:
+        return pd.Series(tstats, index=series.index)
+
+    x = np.arange(window, dtype=np.float64)
+    xm = x - x.mean()
+    sxx = float(np.sum(xm * xm))
+
+    windows = np.lib.stride_tricks.sliding_window_view(vals, window_shape=window)
+    y_mean = windows.mean(axis=1, keepdims=True)
+    ym = windows - y_mean
+    slope = np.sum(ym * xm[None, :], axis=1) / sxx
+    intercept = y_mean[:, 0] - slope * x.mean()
+    resid = windows - (slope[:, None] * x[None, :] + intercept[:, None])
+    rss = np.sum(resid * resid, axis=1)
+    se_slope = np.sqrt(np.maximum(rss / max(window - 2, 1), 0.0) / sxx)
+    t_arr = slope / (se_slope + EPS)
+    tstats[window - 1 :] = t_arr
+    return pd.Series(tstats, index=series.index).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+
 
 def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     out = df.copy()
@@ -1050,14 +1178,37 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     rs = gain / (loss + EPS)
     out["rsi14"] = 100.0 - (100.0 / (1.0 + rs))
 
+    # Rolling Z-Score dengan proteksi + 1e-10
     roll_mean = close.rolling(20, min_periods=10).mean()
     roll_std = close.rolling(20, min_periods=10).std(ddof=0)
     out["zscore20"] = ((close - roll_mean) / (roll_std + EPS)).fillna(0.0)
 
+    # Volume Z-Score
     vol_mean = vol.rolling(20, min_periods=10).mean()
     vol_std = vol.rolling(20, min_periods=10).std(ddof=0)
     out["vol_z20"] = ((vol - vol_mean) / (vol_std + EPS)).fillna(0.0)
 
+    # Rolling VWAP 24-bar (Fair Value Anchor)
+    tp = (high + low + close) / 3.0
+    out["rvwap24"] = ((tp * vol).rolling(24, min_periods=5).sum() / (vol.rolling(24, min_periods=5).sum() + EPS)).fillna(close)
+    out["vwap_dist_atr"] = (close - out["rvwap24"]) / (out["atr14"] + EPS)
+
+    # Kaufman Efficiency Ratio 20-bar (0=random chop, 1=perfect directional flow)
+    net_move = (close - close.shift(20)).abs()
+    path_len = close.diff().abs().rolling(20, min_periods=10).sum()
+    out["er20"] = (net_move / (path_len + EPS)).clip(0.0, 1.0).fillna(0.3)
+
+    # Lo-MacKinlay Variance Ratio VR(4) pada log-return
+    lr1 = np.log((close / close.shift(1).clip(lower=EPS)).clip(lower=EPS))
+    lr4 = np.log((close / close.shift(4).clip(lower=EPS)).clip(lower=EPS))
+    v1 = lr1.rolling(40, min_periods=20).var(ddof=1)
+    v4 = lr4.rolling(40, min_periods=20).var(ddof=1)
+    out["vr4"] = (v4 / (4.0 * v1 + EPS)).clip(0.1, 3.5).fillna(1.0)
+
+    # OLS Regression Slope t-Statistic (signifikansi arah drift)
+    out["slope_tstat20"] = _rolling_ols_tstat(close, window=20)
+
+    # Anatomi candle
     out["candle_range"] = (high - low).clip(lower=min_atr)
     out["candle_body"] = (close - open_p).abs()
     out["upper_wick"] = (high - np.maximum(open_p, close)).clip(lower=0.0)
@@ -1147,21 +1298,21 @@ def evaluate_wick_fakeout(
     for idx in range(max(0, end_idx - 1), end_idx + 1):
         row = df.iloc[idx]
         body = max(float(row["candle_body"]), EPS)
-        if float(row["low"]) < sl and float(row["close"]) > sl and float(row["lower_wick"]) > 1.25 * body:
+        if float(row["low"]) < sl and float(row["close"]) > sl and float(row["lower_wick"]) > 1.30 * body:
             bull_sweep = True
-        if float(row["high"]) > sh and float(row["close"]) < sh and float(row["upper_wick"]) > 1.25 * body:
+        if float(row["high"]) > sh and float(row["close"]) < sh and float(row["upper_wick"]) > 1.30 * body:
             bear_sweep = True
 
     if candidate_dir == "BUY":
         if bull_sweep and not bear_sweep:
-            return 8, "BULL_SWEEP_CONFIRMED"
+            return 6, "BULL_SWEEP_CONFIRMED"
         if bear_sweep:
-            return -10, "BEAR_TRAP_WICK_WARNING"
+            return -12, "BEAR_TRAP_WICK_WARNING"
     elif candidate_dir == "SELL":
         if bear_sweep and not bull_sweep:
-            return 8, "BEAR_SWEEP_CONFIRMED"
+            return 6, "BEAR_SWEEP_CONFIRMED"
         if bull_sweep:
-            return -10, "BULL_TRAP_WICK_WARNING"
+            return -12, "BULL_TRAP_WICK_WARNING"
     return 0, "NEUTRAL_WICK"
 
 
@@ -1170,18 +1321,17 @@ def classify_regime(row: pd.Series) -> str:
     atr = float(row["atr14"])
     atr_rank = float(row["atr_rank"])
     c_range = float(row["candle_range"])
-    ema9 = float(row["ema9"])
-    ema21 = float(row["ema21"])
-    ema50 = float(row["ema50"])
-    zscore = float(row["zscore20"])
+    er20 = float(row["er20"])
+    vr4 = float(row["vr4"])
+    tstat = abs(float(row["slope_tstat20"]))
 
-    if atr_rank > 0.95 or c_range > 3.4 * atr:
+    if atr_rank > 0.95 or c_range > 3.3 * atr:
         return "HIGH_VOL_SPIKE"
-    if adx < 16.0 and abs(ema21 - ema50) / (atr + EPS) < 0.35:
+    if (er20 < 0.20 and vr4 < 0.85) or (adx < 16.0 and tstat < 1.3):
         return "CHOPPY"
-    if atr_rank > 0.62 and adx >= 20.0 and abs(zscore) >= 1.05:
+    if atr_rank > 0.62 and er20 >= 0.30 and vr4 >= 1.05 and tstat >= 2.0:
         return "BREAKOUT"
-    if adx >= 18.0 and ((ema9 > ema21 > ema50) or (ema9 < ema21 < ema50)):
+    if adx >= 18.0 and er20 >= 0.25 and tstat >= 1.8:
         return "TREND"
     return "RANGE"
 
@@ -1201,10 +1351,11 @@ def classify_row_bias(row: pd.Series) -> str:
     ema50 = float(row["ema50"])
     close_p = float(row["close"])
     atr = float(row["atr14"])
+    tstat = float(row["slope_tstat20"])
     sep = (ema21 - ema50) / max(atr, EPS)
-    if sep > 0.20 and close_p > ema50:
+    if (sep > 0.18 and close_p > ema50) or (tstat >= 2.2 and close_p > ema21):
         return "BULL"
-    if sep < -0.20 and close_p < ema50:
+    if (sep < -0.18 and close_p < ema50) or (tstat <= -2.2 and close_p < ema21):
         return "BEAR"
     return "RANGE"
 
@@ -1227,7 +1378,7 @@ def get_tf_bias(df: pd.DataFrame, target_ts: pd.Timestamp) -> str:
 
 
 # ==============================================================================
-# 7. MESIN EVALUASI SINYAL DUAL-MODE (SCALP & SWING)
+# 7. MESIN EVALUASI SINYAL KUANTITATIF ORTHOGONAL
 # ==============================================================================
 
 def evaluate_setup_at_index(
@@ -1240,6 +1391,7 @@ def evaluate_setup_at_index(
     sl_mult_override: Optional[float] = None,
     tp1_rr_override: Optional[float] = None,
     min_score_override: Optional[int] = None,
+    live_spread_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     row = primary_df.iloc[end_idx]
     regime = classify_regime(row)
@@ -1249,6 +1401,10 @@ def evaluate_setup_at_index(
     rsi = float(row["rsi14"])
     zscore = float(row["zscore20"])
     vol_z = float(row["vol_z20"])
+    vwap_dist_atr = float(row["vwap_dist_atr"])
+    er20 = float(row["er20"])
+    vr4 = float(row["vr4"])
+    tstat = float(row["slope_tstat20"])
     atr = float(row["atr14"])
     ema9 = float(row["ema9"])
     ema21 = float(row["ema21"])
@@ -1259,120 +1415,148 @@ def evaluate_setup_at_index(
 
     min_score = int(min_score_override if min_score_override is not None else mode_cfg["min_score"])
     sl_mult = float(sl_mult_override if sl_mult_override is not None else mode_cfg["sl_atr_mult"])
+    max_sl_mult = float(mode_cfg["max_sl_atr_mult"])
     tp_rr = mode_cfg["tp_rr"]
     if tp1_rr_override is not None:
         tp_rr = (float(tp1_rr_override), float(tp1_rr_override) + 0.85, float(tp1_rr_override) + 1.85)
 
     if regime in ("CHOPPY", "HIGH_VOL_SPIKE"):
-        return {"decision": "NO_SIGNAL", "reason": f"REGIME_FILTER ({regime})", "regime": regime, "score": 0, "zscore": zscore}
+        return {"decision": "NO_SIGNAL", "reason": f"REGIME_FILTER ({regime}, ER={er20:.2f})", "regime": regime, "score": 0, "zscore": zscore, "er": er20}
 
-    if adx < float(mode_cfg["min_adx"]):
-        return {"decision": "NO_SIGNAL", "reason": f"WEAK_ADX ({adx:.1f} < {mode_cfg['min_adx']})", "regime": regime, "score": 0, "zscore": zscore}
+    if adx < float(mode_cfg["min_adx"]) and abs(tstat) < 2.2:
+        return {"decision": "NO_SIGNAL", "reason": f"WEAK_TREND (ADX={adx:.1f}, t={tstat:+.1f})", "regime": regime, "score": 0, "zscore": zscore, "er": er20}
+
+    if er20 < float(mode_cfg["min_er"]) and vr4 < 0.90:
+        return {"decision": "NO_SIGNAL", "reason": f"LOW_EFFICIENCY (ER={er20:.2f}, VR4={vr4:.2f})", "regime": regime, "score": 0, "zscore": zscore, "er": er20}
 
     struct = analyze_structure_at_index(primary_df, end_idx)
-
     best_eval: Optional[Dict[str, Any]] = None
+
     for direction in ("BUY", "SELL"):
         score = 0
         reasons: List[str] = []
 
+        # C1. Statistical Drift (OLS t-stat + EMA alignment, maks 22)
         if direction == "BUY":
-            if ema9 > ema21 > ema50 and close_p > ema21:
+            if tstat >= 2.2 and ema9 > ema21 > ema50 and close_p > ema21:
                 score += 22
-            elif ema9 > ema21 and close_p > ema21:
+            elif tstat >= 1.5 and ema9 > ema21 and close_p > ema21:
                 score += 15
-            elif close_p > ema50:
+            elif close_p > ema50 and tstat > 0.5:
                 score += 8
             else:
-                reasons.append("EMA_NOT_BULL")
+                reasons.append(f"DRIFT_NOT_BULL(t={tstat:+.1f})")
         else:
-            if ema9 < ema21 < ema50 and close_p < ema21:
+            if tstat <= -2.2 and ema9 < ema21 < ema50 and close_p < ema21:
                 score += 22
-            elif ema9 < ema21 and close_p < ema21:
+            elif tstat <= -1.5 and ema9 < ema21 and close_p < ema21:
                 score += 15
-            elif close_p < ema50:
+            elif close_p < ema50 and tstat < -0.5:
                 score += 8
             else:
-                reasons.append("EMA_NOT_BEAR")
+                reasons.append(f"DRIFT_NOT_BEAR(t={tstat:+.1f})")
 
+        # C2. Market Structure BOS / ChoCh (maks 20)
         if direction == "BUY":
             if struct["bos"] == "BULL_BOS" or struct["choch"] == "BULL_CHOCH":
-                score += 22
+                score += 20
             elif struct["bias"] == "BULL":
-                score += 16
+                score += 15
             elif struct["bias"] == "RANGE":
-                score += 8
+                score += 7
             else:
                 reasons.append("STRUCT_BEAR")
         else:
             if struct["bos"] == "BEAR_BOS" or struct["choch"] == "BEAR_CHOCH":
-                score += 22
+                score += 20
             elif struct["bias"] == "BEAR":
-                score += 16
+                score += 15
             elif struct["bias"] == "RANGE":
-                score += 8
+                score += 7
             else:
                 reasons.append("STRUCT_BULL")
 
+        # C3. Keselarasan Multi-Timeframe (maks 18)
         mtf_conflict = False
         if direction == "BUY":
             if context_bias == "BEAR" or macro_bias == "BEAR":
                 mtf_conflict = True
                 reasons.append(f"MTF_CONFLICT(ctx={context_bias},mac={macro_bias})")
             else:
-                score += 12 if context_bias == "BULL" else 7
-                score += 8 if macro_bias == "BULL" else 5
+                score += 10 if context_bias == "BULL" else 6
+                score += 8 if macro_bias == "BULL" else 4
         else:
             if context_bias == "BULL" or macro_bias == "BULL":
                 mtf_conflict = True
                 reasons.append(f"MTF_CONFLICT(ctx={context_bias},mac={macro_bias})")
             else:
-                score += 12 if context_bias == "BEAR" else 7
-                score += 8 if macro_bias == "BEAR" else 5
+                score += 10 if context_bias == "BEAR" else 6
+                score += 8 if macro_bias == "BEAR" else 4
 
+        # C4. Efficiency & Variance Persistence (maks 14)
+        if er20 >= 0.35:
+            score += 8
+        elif er20 >= 0.24:
+            score += 5
+        if vr4 >= 1.05:
+            score += 6
+        elif vr4 >= 0.90:
+            score += 3
+
+        # C5. Momentum, RVWAP Fair-Value & Anatomi Candle (maks 14)
+        vwap_stretched = False
+        vwap_cap = float(mode_cfg["vwap_atr_cap"])
         if direction == "BUY":
-            if plus_di > minus_di and 48.0 <= rsi <= 69.0:
-                score += 10
-            elif plus_di > minus_di and 42.0 <= rsi <= 73.0:
-                score += 6
+            if vwap_dist_atr > vwap_cap:
+                vwap_stretched = True
+                reasons.append(f"STRETCHED_ABOVE_VWAP({vwap_dist_atr:+.2f}ATR)")
+            elif 0.0 <= vwap_dist_atr <= 1.35:
+                score += 5
+            if plus_di > minus_di and 46.0 <= rsi <= 68.0:
+                score += 5
+            elif plus_di > minus_di and 40.0 <= rsi <= 72.0:
+                score += 3
             else:
                 reasons.append(f"MOM_WEAK(RSI={rsi:.1f})")
             if close_p > open_p and body_ratio >= 0.38:
-                score += 6
+                score += 4
         else:
-            if minus_di > plus_di and 31.0 <= rsi <= 52.0:
-                score += 10
-            elif minus_di > plus_di and 27.0 <= rsi <= 58.0:
-                score += 6
+            if vwap_dist_atr < -vwap_cap:
+                vwap_stretched = True
+                reasons.append(f"STRETCHED_BELOW_VWAP({vwap_dist_atr:+.2f}ATR)")
+            elif -1.35 <= vwap_dist_atr <= 0.0:
+                score += 5
+            if minus_di > plus_di and 32.0 <= rsi <= 54.0:
+                score += 5
+            elif minus_di > plus_di and 28.0 <= rsi <= 60.0:
+                score += 3
             else:
                 reasons.append(f"MOM_WEAK(RSI={rsi:.1f})")
             if close_p < open_p and body_ratio >= 0.38:
-                score += 6
+                score += 4
 
+        # C6. Volume Participation & Z-Score Discipline (maks 12)
         z_cap = float(mode_cfg["zscore_entry_cap"])
         z_overextended = False
         if direction == "BUY":
-            if 0.0 <= zscore <= 1.85:
+            if -0.45 <= zscore <= 1.75:
                 score += 7
-            elif -0.65 <= zscore < 0.0:
-                score += 4
             elif zscore > z_cap:
                 z_overextended = True
                 reasons.append(f"ZSCORE_OVEREXTENDED({zscore:+.2f})")
         else:
-            if -1.85 <= zscore <= 0.0:
+            if -1.75 <= zscore <= 0.45:
                 score += 7
-            elif 0.0 < zscore <= 0.65:
-                score += 4
             elif zscore < -z_cap:
                 z_overextended = True
                 reasons.append(f"ZSCORE_OVEREXTENDED({zscore:+.2f})")
 
-        if vol_z >= 0.10:
+        if vol_z >= 0.25:
             score += 5
-        elif vol_z >= -0.45:
+        elif vol_z >= -0.35:
             score += 3
 
+        # Wick/Fakeout Filter (Non-menghambat)
         wick_pts, wick_tag = evaluate_wick_fakeout(primary_df, end_idx, struct, direction)
         score = max(0, min(100, score + wick_pts))
 
@@ -1381,6 +1565,7 @@ def evaluate_setup_at_index(
             "score": int(score),
             "mtf_conflict": mtf_conflict,
             "z_overextended": z_overextended,
+            "vwap_stretched": vwap_stretched,
             "wick_tag": wick_tag,
             "reasons": reasons,
         }
@@ -1391,21 +1576,14 @@ def evaluate_setup_at_index(
     direction = best_eval["direction"]
     score = best_eval["score"]
 
-    if best_eval["mtf_conflict"]:
+    if best_eval["mtf_conflict"] or best_eval["z_overextended"] or best_eval["vwap_stretched"]:
         return {
             "decision": "NO_SIGNAL",
             "reason": "; ".join(best_eval["reasons"]),
             "regime": regime,
             "score": score,
             "zscore": zscore,
-        }
-    if best_eval["z_overextended"]:
-        return {
-            "decision": "NO_SIGNAL",
-            "reason": "; ".join(best_eval["reasons"]),
-            "regime": regime,
-            "score": score,
-            "zscore": zscore,
+            "er": er20,
         }
     if score < min_score:
         return {
@@ -1414,15 +1592,28 @@ def evaluate_setup_at_index(
             "regime": regime,
             "score": score,
             "zscore": zscore,
+            "er": er20,
         }
 
     digits = int(sym_cfg["digits"])
     tick_size = float(sym_cfg["tick_size"])
-    spread_price = float(sym_cfg["spread_points"]) * tick_size
+    default_spread = float(sym_cfg["spread_points"]) * tick_size
+    spread_price = max(default_spread, live_spread_override) if live_spread_override else default_spread
     slippage_price = float(sym_cfg["slippage_points"]) * tick_size
-    min_stop_dist = max(float(sym_cfg["min_stop_ticks"]) * tick_size, spread_price * 2.2)
+    min_stop_dist = max(float(sym_cfg["min_stop_ticks"]) * tick_size, spread_price * 2.5)
 
-    raw_sl_dist = max(atr * sl_mult, min_stop_dist)
+    # Structural Stop Loss Anchoring (dibatasi antara [sl_mult * ATR, max_sl_mult * ATR])
+    base_sl_dist = max(atr * sl_mult, min_stop_dist)
+    max_sl_dist = max(atr * max_sl_mult, min_stop_dist * 1.4)
+    entry = round_to_tick(close_p, tick_size, digits)
+
+    if direction == "BUY":
+        struct_dist = (entry - float(struct["last_swing_low"])) + (0.25 * atr)
+        raw_sl_dist = min(max_sl_dist, max(base_sl_dist, struct_dist)) if 0.90 * base_sl_dist <= struct_dist <= max_sl_dist else base_sl_dist
+    else:
+        struct_dist = (float(struct["last_swing_high"]) - entry) + (0.25 * atr)
+        raw_sl_dist = min(max_sl_dist, max(base_sl_dist, struct_dist)) if 0.90 * base_sl_dist <= struct_dist <= max_sl_dist else base_sl_dist
+
     if spread_price / max(raw_sl_dist, EPS) > float(sym_cfg["max_spread_to_sl_ratio"]):
         return {
             "decision": "NO_SIGNAL",
@@ -1430,9 +1621,9 @@ def evaluate_setup_at_index(
             "regime": regime,
             "score": score,
             "zscore": zscore,
+            "er": er20,
         }
 
-    entry = round_to_tick(close_p, tick_size, digits)
     zone_half = min(
         atr * float(mode_cfg["entry_zone_atr_mult"]),
         entry * float(mode_cfg["entry_zone_max_pct"]),
@@ -1462,6 +1653,7 @@ def evaluate_setup_at_index(
             "regime": regime,
             "score": score,
             "zscore": zscore,
+            "er": er20,
         }
 
     lot, risk_usd, risk_pct_actual = calculate_lot_and_risk(
@@ -1489,16 +1681,17 @@ def evaluate_setup_at_index(
         "score": score,
         "regime": regime,
         "zscore": round(zscore, 2),
-        "spread_price": round(spread_price, digits) if digits > 0 else round(spread_price),
-        "slippage_price": round(slippage_price, digits) if digits > 0 else round(slippage_price),
+        "er": round(er20, 2),
+        "vr4": round(vr4, 2),
+        "tstat": round(tstat, 2),
+        "spread_price": round(spread_price, digits),
+        "slippage_price": round(slippage_price, digits),
         "wick_tag": best_eval["wick_tag"],
-        "adx": round(adx, 1),
-        "rsi": round(rsi, 1),
     }
 
 
 # ==============================================================================
-# 8. BACKTEST REALISTIS, GRID SEARCH BERPENALTI, & EVALUASI OUT-OF-SAMPLE
+# 8. BACKTEST REALISTIS, PENALIZED GRID SEARCH, & STRICT OOS EDGE GATE
 # ==============================================================================
 
 def simulate_backtest(
@@ -1643,10 +1836,6 @@ def simulate_backtest(
                     rem_weight = 0.0
                     exit_bar = j
 
-        comm_usd = float(sym_cfg.get("commission_per_lot_usd", 0.0))
-        if comm_usd > 0:
-            realized_r -= 0.02
-
         risk_frac = GLOBAL_CONFIG["risk_per_trade_pct"] / 100.0
         equity *= max(0.05, 1.0 + realized_r * risk_frac)
         equity_curve.append(equity)
@@ -1663,6 +1852,8 @@ def simulate_backtest(
     gross_loss = abs(sum(r for r in trade_r_list if r < 0))
     pf = gross_win / gross_loss if gross_loss > EPS else (3.0 if gross_win > 0 else 0.0)
     expectancy_r = float(np.mean(trade_r_list)) if trades > 0 else 0.0
+    std_r = float(np.std(trade_r_list, ddof=1)) if trades > 1 else 0.0
+    t_stat_r = (expectancy_r / (std_r / math.sqrt(trades) + EPS)) if trades > 1 else 0.0
     win_rate = (wins / trades) * 100.0 if trades > 0 else 0.0
     net_ret_pct = (equity - 1.0) * 100.0
 
@@ -1672,6 +1863,7 @@ def simulate_backtest(
         "win_rate_pct": round(win_rate, 1),
         "profit_factor": round(pf, 2),
         "expectancy_r": round(expectancy_r, 3),
+        "t_stat_r": round(t_stat_r, 2),
         "max_drawdown_pct": round(max_dd * 100.0, 2),
         "net_return_pct": round(net_ret_pct, 2),
         "equity_curve": equity_curve,
@@ -1690,7 +1882,7 @@ def optimize_and_validate(
 ) -> Dict[str, Any]:
     n = len(primary_df)
     split_idx = max(80, int(n * GLOBAL_CONFIG["is_split_ratio"]))
-    split_idx = min(split_idx, n - 30)
+    split_idx = min(split_idx, n - 25)
 
     best_params = {
         "sl_mult": float(mode_cfg["sl_atr_mult"]),
@@ -1712,13 +1904,14 @@ def optimize_and_validate(
                         float(sl_m), float(tp1_r), int(sc_min),
                     )
                     min_tr = int(GLOBAL_CONFIG["min_is_trades"])
-                    sample_penalty = 0.0 if res["trades"] >= min_tr else (min_tr - res["trades"]) * 4.0
-                    dd_penalty = res["max_drawdown_pct"] * 1.45
-                    pf_capped = min(res["profit_factor"], 4.0)
+                    sample_penalty = 0.0 if res["trades"] >= min_tr else (min_tr - res["trades"]) * 4.5
+                    dd_penalty = res["max_drawdown_pct"] * 1.55
+                    pf_capped = min(res["profit_factor"], 3.5)
                     obj = (
-                        (res["expectancy_r"] * 24.0)
-                        + (pf_capped * 8.0)
-                        + (res["net_return_pct"] * 0.35)
+                        (res["expectancy_r"] * 22.0)
+                        + (res["t_stat_r"] * 3.5)
+                        + (pf_capped * 7.5)
+                        + (res["net_return_pct"] * 0.30)
                         - dd_penalty
                         - sample_penalty
                     )
@@ -1734,16 +1927,17 @@ def optimize_and_validate(
 
     is_healthy = (
         oos_res["trades"] >= GLOBAL_CONFIG["min_oos_trades"]
-        and oos_res["profit_factor"] >= 1.00
+        and oos_res["profit_factor"] >= GLOBAL_CONFIG["min_oos_profit_factor"]
+        and oos_res["expectancy_r"] >= GLOBAL_CONFIG["min_oos_expectancy_r"]
     )
-    audit_status = "VALIDATED_OOS" if is_healthy else "OOS_LOW_EDGE_OR_SAMPLE"
+    audit_status = "VALIDATED_OOS" if is_healthy else "OOS_EDGE_UNPROVEN"
     auditor.log(
         "BACKTEST_VALIDATION",
         symbol,
         mode,
         mode_cfg["primary_tf"],
         audit_status,
-        f"IS trades={best_is_res['trades']}, OOS trades={oos_res['trades']}, OOS PF={oos_res['profit_factor']}",
+        f"IS={best_is_res['trades']}t(PF:{best_is_res['profit_factor']}), OOS={oos_res['trades']}t(PF:{oos_res['profit_factor']}, E:{oos_res['expectancy_r']:+.3f}R)",
         {
             "best_params": best_params,
             "in_sample": {k: v for k, v in best_is_res.items() if k != "equity_curve"},
@@ -1762,19 +1956,20 @@ def optimize_and_validate(
 
 
 def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> None:
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8), dpi=130)
+    n_items = max(len(bt_results), 1)
+    rows = max(2, math.ceil(n_items / 2))
+    fig, axes = plt.subplots(rows, 2, figsize=(13, 3.6 * rows), dpi=130)
     fig.patch.set_facecolor("#0d1117")
     flat_axes = axes.flatten()
 
-    for idx in range(4):
-        ax = flat_axes[idx]
+    for idx, ax in enumerate(flat_axes):
         ax.set_facecolor("#161b22")
         ax.tick_params(colors="#c9d1d9", labelsize=8)
         for spine in ax.spines.values():
             spine.set_color("#30363d")
 
         if idx >= len(bt_results):
-            ax.set_title("No Data", color="#8b949e", fontsize=10)
+            ax.set_visible(False)
             continue
 
         item = bt_results[idx]
@@ -1785,33 +1980,34 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
         x_vals = list(range(len(combined_eq)))
         split_x = max(0, len(is_eq) - 1)
 
-        ax.plot(x_vals[: split_x + 1], combined_eq[: split_x + 1], color="#58a6ff", linewidth=1.8, label="In-Sample (70%)")
+        ax.plot(x_vals[: split_x + 1], combined_eq[: split_x + 1], color="#58a6ff", linewidth=1.8, label="In-Sample (65%)")
         if len(combined_eq) > split_x + 1:
-            ax.plot(x_vals[split_x:], combined_eq[split_x:], color="#3fb950", linewidth=2.0, label="Out-of-Sample (30%)")
+            ax.plot(x_vals[split_x:], combined_eq[split_x:], color="#3fb950", linewidth=2.0, label="Out-of-Sample (35%)")
         ax.axvline(split_x, color="#f0883e", linestyle="--", linewidth=1.0, alpha=0.85)
         ax.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
 
         oos = item["oos"]
         in_s = item["is"]
+        gate_lbl = "PASS" if item["oos_healthy"] else "BLOCK"
         title = (
-            f"{item['symbol']} | {item['mode']} — "
+            f"{item['symbol']} | {item['mode']} [{gate_lbl}] — "
             f"IS PF:{in_s['profit_factor']:.2f} ({in_s['trades']}t) | "
-            f"OOS PF:{oos['profit_factor']:.2f} ({oos['trades']}t) DD:{oos['max_drawdown_pct']:.1f}%"
+            f"OOS PF:{oos['profit_factor']:.2f} E:{oos['expectancy_r']:+.2f}R ({oos['trades']}t)"
         )
-        ax.set_title(title, color="#f0f6fc", fontsize=9.2, fontweight="bold", pad=8)
+        ax.set_title(title, color="#f0f6fc", fontsize=8.8, fontweight="bold", pad=8)
         ax.set_xlabel("Closed Trades", color="#8b949e", fontsize=8)
         ax.set_ylabel("Equity (Base 1.0)", color="#8b949e", fontsize=8)
         ax.grid(color="#21262d", linestyle="-", linewidth=0.6)
         ax.legend(loc="upper left", fontsize=7.5, facecolor="#0d1117", edgecolor="#30363d", labelcolor="#c9d1d9")
 
     fig.suptitle(
-        f"VOL_100 & VOL_88 Quantitative Backtest (IS vs OOS + Spread/Slippage) | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"Quant Walk-Forward Backtest (IS vs OOS + Spread/Slippage) | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
         color="#f0f6fc",
         fontsize=11,
         fontweight="bold",
-        y=0.98,
+        y=0.99,
     )
-    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
     out_parent = Path(chart_path).parent
     if str(out_parent) not in ("", "."):
         out_parent.mkdir(parents=True, exist_ok=True)
@@ -1944,9 +2140,9 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
         f"⚡ <b>{sig['symbol']} | {sig['mode']} | {sig['direction']}</b>\n"
         f"🎯 Entry: <code>{e_str}</code> | 🛑 SL: <code>{sl_str}</code>\n"
         f"✅ TP1: <code>{tp1_str}</code> | TP2: <code>{tp2_str}</code> | TP3: <code>{tp3_str}</code>\n"
-        f"📐 Lot: <code>{sig['lot']:.2f}</code> | Skor: <code>{sig['score']}/100</code> | Regime: <code>{sig['regime']}</code>\n"
+        f"📐 Lot: <code>{sig['lot']:.2f}</code> ({GLOBAL_CONFIG['account_type']}) | Skor: <code>{sig['score']}/100</code> | Regime: <code>{sig['regime']}</code>\n"
         f"🔄 Trail: Aktif @ TP1 (BE) | 🕒 <code>{now_hhmm}</code>\n"
-        f"📊 Zona: <code>{emin_str}-{emax_str}</code> | Z: <code>{sig['zscore']:+.2f}</code> | OOS PF: <code>{sig['oos_pf']:.2f}</code>"
+        f"📊 Zona: <code>{emin_str}-{emax_str}</code> | ER: <code>{sig['er']:.2f}</code> | OOS PF: <code>{sig['oos_pf']:.2f}</code> (<code>{sig['oos_exp']:+.2f}R</code>)"
     )
 
 
@@ -1994,8 +2190,8 @@ def process_telegram_check_command(
         db.set_state("last_telegram_update_id", str(max_uid))
 
     if check_requested:
-        lines = [f"📡 <b>STATUS LIVE VOL_100 &amp; VOL_88</b> | 🕒 <code>{utc_now().strftime('%H:%M UTC')}</code>"]
-        for symbol in ("VOL_100", "VOL_88"):
+        lines = [f"📡 <b>QUANT STATUS MT5 HEADWAY</b> | 🕒 <code>{utc_now().strftime('%H:%M UTC')}</code>"]
+        for symbol in SYMBOLS_CONFIG:
             snap = snapshots.get(symbol, {})
             if snap.get("outage"):
                 lines.append(f"• <b>{symbol}</b>: <code>DATA_OUTAGE</code> ({snap.get('reason', 'N/A')})")
@@ -2003,6 +2199,7 @@ def process_telegram_check_command(
             digits = int(SYMBOLS_CONFIG[symbol]["digits"])
             price_str = format_price(float(snap.get("price", 0.0)), digits)
             src_tag = snap.get("primary_source", "UNKNOWN")
+            mkt_status = snap.get("market_status", "OPEN")
             scalp = snap.get("SCALP", {})
             swing = snap.get("SWING", {})
             last_sig = db.get_last_signal(symbol)
@@ -2012,9 +2209,9 @@ def process_telegram_check_command(
                 else "Belum ada"
             )
             lines.append(
-                f"• <b>{symbol}</b> (<code>{price_str}</code> | Feed: <code>{src_tag}</code>)\n"
-                f"  SCALP: <code>{scalp.get('decision', 'NO_SIGNAL')}</code> ({scalp.get('score', 0)}/100, {scalp.get('regime', '-')}) — {scalp.get('reason', '-')}\n"
-                f"  SWING: <code>{swing.get('decision', 'NO_SIGNAL')}</code> ({swing.get('score', 0)}/100, {swing.get('regime', '-')}) — {swing.get('reason', '-')}\n"
+                f"• <b>{symbol}</b> (<code>{price_str}</code> | {src_tag} | {mkt_status})\n"
+                f"  SCALP: <code>{scalp.get('decision', 'NO_SIGNAL')}</code> ({scalp.get('score', 0)}/100) — {scalp.get('reason', '-')}\n"
+                f"  SWING: <code>{swing.get('decision', 'NO_SIGNAL')}</code> ({swing.get('score', 0)}/100) — {swing.get('reason', '-')}\n"
                 f"  Last: <code>{last_txt}</code>"
             )
         send_telegram_message("\n".join(lines), chat_id=auth_chat_id)
@@ -2034,7 +2231,7 @@ def notify_data_outage(db: SignalDatabase, details: str) -> None:
 
     msg = (
         f"⚠️ <b>DATA_OUTAGE | NO_SIGNAL</b>\n"
-        f"Sumber data VOL_100/VOL_88 gagal, kosong, atau stale.\n"
+        f"Feed data publik gagal, kosong, atau stale.\n"
         f"Detail: <code>{details[:240]}</code>\n"
         f"🕒 <code>{now.strftime('%H:%M UTC')}</code> | Keluar aman (exit 0)."
     )
@@ -2053,9 +2250,12 @@ def run_pipeline() -> int:
     bt_results: List[Dict[str, Any]] = []
     outage_reasons: List[str] = []
     signals_sent_this_run = 0
+    btc_high_vol_stress = False
 
     try:
         daily_count = db.count_signals_today_utc()
+        macro_events = fetch_high_impact_events(db, auditor)
+
         needed_tfs = sorted(
             {
                 MODE_CONFIG["SCALP"]["primary_tf"],
@@ -2068,8 +2268,9 @@ def run_pipeline() -> int:
         )
 
         for symbol, sym_cfg in SYMBOLS_CONFIG.items():
-            raw_frames, tf_sources, sym_outages = fetch_symbol_timeframes_with_failover(
-                symbol, needed_tfs, sym_cfg, auditor
+            market_open, mkt_reason = is_market_open(sym_cfg["market_type"])
+            raw_frames, tf_sources, live_bbo, sym_outages = fetch_symbol_timeframes_with_failover(
+                symbol, needed_tfs, sym_cfg, market_open, auditor
             )
             if raw_frames is None:
                 outage_reasons.extend(sym_outages)
@@ -2080,12 +2281,26 @@ def run_pipeline() -> int:
             tf_frames = {tf: compute_indicators(df_tf, tick_size) for tf, df_tf in raw_frames.items()}
 
             m5_df = tf_frames[MODE_CONFIG["SCALP"]["primary_tf"]]
-            latest_live_price = float(m5_df["close"].iloc[-1])
+            latest_candle_price = float(m5_df["close"].iloc[-1])
+            if symbol == "BTCUSD":
+                m5_closed = m5_df.iloc[get_closed_bar_index(m5_df, "M5")]
+                btc_high_vol_stress = classify_regime(m5_closed) == "HIGH_VOL_SPIKE"
+
+            live_spread: Optional[float] = None
+            if live_bbo is not None and market_open:
+                latest_live_price = (live_bbo[0] + live_bbo[1]) * 0.5
+                live_spread = max(tick_size, live_bbo[1] - live_bbo[0])
+            else:
+                latest_live_price = latest_candle_price
+
+            news_blocked, news_reason = check_news_blackout(sym_cfg["currencies"], macro_events)
+            mkt_status_str = news_reason if news_blocked else ("OPEN" if market_open else mkt_reason)
 
             snapshots[symbol] = {
                 "outage": False,
                 "price": latest_live_price,
                 "primary_source": tf_sources.get(MODE_CONFIG["SCALP"]["primary_tf"], "UNKNOWN"),
+                "market_status": mkt_status_str,
                 "sources": tf_sources,
             }
 
@@ -2101,12 +2316,32 @@ def run_pipeline() -> int:
                 bt = optimize_and_validate(symbol, mode_name, p_df, c_df, m_df, sym_cfg, mode_cfg, auditor)
                 bt_results.append(bt)
 
+                if not market_open:
+                    eval_res = {"decision": "NO_SIGNAL", "reason": f"MARKET_CLOSED ({mkt_reason})", "regime": "CLOSED", "score": 0, "zscore": 0.0}
+                    snapshots[symbol][mode_name] = eval_res
+                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
+                    continue
+
+                if news_blocked and sym_cfg["market_type"] != "CRYPTO_24_7":
+                    eval_res = {"decision": "NO_SIGNAL", "reason": news_reason, "regime": "NEWS_BLACKOUT", "score": 0, "zscore": 0.0}
+                    snapshots[symbol][mode_name] = eval_res
+                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
+                    continue
+
+                if is_rollover_illiquid_window(sym_cfg["market_type"], mode_name):
+                    eval_res = {"decision": "NO_SIGNAL", "reason": "ILLIQUID_ROLLOVER_UTC (21:00-00:30)", "regime": "ROLLOVER", "score": 0, "zscore": 0.0}
+                    snapshots[symbol][mode_name] = eval_res
+                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
+                    continue
+
                 closed_idx = get_closed_bar_index(p_df, p_tf)
                 closed_ts = p_df["timestamp"].iloc[closed_idx]
                 ctx_bias = get_tf_bias(c_df, closed_ts)
                 mac_bias = get_tf_bias(m_df, closed_ts)
 
                 best_p = bt["best_params"]
+                eff_min_score = best_p["min_score"] + (6 if (symbol == "ETHUSD" and btc_high_vol_stress) else 0)
+
                 eval_res = evaluate_setup_at_index(
                     p_df,
                     closed_idx,
@@ -2116,9 +2351,22 @@ def run_pipeline() -> int:
                     mode_cfg,
                     sl_mult_override=best_p["sl_mult"],
                     tp1_rr_override=best_p["tp1_rr"],
-                    min_score_override=best_p["min_score"],
+                    min_score_override=eff_min_score,
+                    live_spread_override=live_spread,
                 )
 
+                # Strict Out-of-Sample Statistical Edge Gate (skeptis terhadap edge yang belum teruji OOS)
+                if eval_res["decision"] in ("BUY", "SELL") and GLOBAL_CONFIG["enforce_oos_gate"] and not bt["oos_healthy"]:
+                    oos = bt["oos"]
+                    eval_res = {
+                        "decision": "NO_SIGNAL",
+                        "reason": f"OOS_EDGE_UNPROVEN (OOS={oos['trades']}t, PF={oos['profit_factor']:.2f}, E={oos['expectancy_r']:+.2f}R)",
+                        "regime": eval_res["regime"],
+                        "score": eval_res["score"],
+                        "zscore": eval_res["zscore"],
+                    }
+
+                # Guard batas zona entry valid terhadap harga terkini
                 if eval_res["decision"] in ("BUY", "SELL"):
                     if not (eval_res["entry_min"] <= latest_live_price <= eval_res["entry_max"]):
                         eval_res = {
@@ -2129,6 +2377,19 @@ def run_pipeline() -> int:
                             "zscore": eval_res["zscore"],
                         }
 
+                # Guard korelasi grup (cegah double-exposure searah pada aset berkorelasi dalam 90 menit)
+                if eval_res["decision"] in ("BUY", "SELL"):
+                    corr_group = ("BTCUSD", "ETHUSD") if symbol in ("BTCUSD", "ETHUSD") else ("EURUSD", "XAUUSD")
+                    if db.has_recent_correlated_signal(corr_group, eval_res["direction"], window_min=90):
+                        eval_res = {
+                            "decision": "NO_SIGNAL",
+                            "reason": f"CORRELATED_EXPOSURE_GUARD ({corr_group})",
+                            "regime": eval_res["regime"],
+                            "score": eval_res["score"],
+                            "zscore": eval_res["zscore"],
+                        }
+
+                # Guard cooldown, anti-flip-flop, & kuota harian
                 if eval_res["decision"] in ("BUY", "SELL"):
                     if daily_count >= GLOBAL_CONFIG["max_daily_signals_total"]:
                         eval_res = {
@@ -2174,14 +2435,12 @@ def run_pipeline() -> int:
                         "score": eval_res["score"],
                         "regime": eval_res["regime"],
                         "zscore": eval_res["zscore"],
+                        "er": eval_res["er"],
                         "oos_pf": bt["oos"]["profit_factor"],
+                        "oos_exp": bt["oos"]["expectancy_r"],
                     }
 
                     msg = format_signal_notification(sig_payload, int(sym_cfg["digits"]))
-                    if tf_sources.get(p_tf) == "TEMPLATE_LOCAL":
-                        msg += "\n⚠️ <i>Data: TEMPLATE_LOCAL (hubungkan CSV/JSON Headway MT5 live!)</i>"
-                    elif tf_sources.get(p_tf) == "PUBLIC_WS":
-                        msg += "\n⚠️ <i>Data: PUBLIC_WS (pastikan WS_SYMBOL cocok dg Headway)</i>"
                     send_telegram_message(msg)
                     send_discord_message(msg)
                     db.record_signal(sig_payload)
@@ -2213,7 +2472,7 @@ def run_pipeline() -> int:
             if GLOBAL_CONFIG["send_chart_on_signal"] and signals_sent_this_run > 0:
                 send_telegram_photo(
                     GLOBAL_CONFIG["chart_path"],
-                    f"📈 Backtest IS vs OOS VOL_100 & VOL_88 ({utc_now().strftime('%Y-%m-%d %H:%M UTC')})",
+                    f"📈 Quant Backtest IS vs OOS MT5 Headway ({utc_now().strftime('%Y-%m-%d %H:%M UTC')})",
                 )
 
         process_telegram_check_command(db, snapshots)
