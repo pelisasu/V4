@@ -704,10 +704,6 @@ class SignalDatabase:
 
     def close(self) -> None:
         self.conn.close()
-```
-
-#### BAGIAN 2 dari 3
-```python
 # ==============================================================================
 # 5. KALENDER MAKRO & SUMBER DATA PUBLIK MULTI-FAILOVER TERPAGINASI
 # ==============================================================================
