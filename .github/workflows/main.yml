@@ -1,129 +1,83 @@
-name: Unified QuantDesk Bot (TradFi & Crypto)
+name: Synthetic Index Signal Bot (VOL_100 & VOL_88)
 
 on:
   schedule:
-    # Runs every 15 minutes aligned to candle closes
-    - cron: '1,16,31,46 * * * *'
-    # Weekly Walk-Forward & Monte Carlo recalibration (Sunday 00:10 UTC)
-    - cron: '10 0 * * 0'
+    # Cron rapat setiap 5 menit (UTC) untuk evaluasi candle tertutup & perintah /check
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
-      desk:
-        description: 'Which desk to execute'
-        required: true
-        default: 'all'
-        type: choice
-        options:
-          - all
-          - tradfi
-          - crypto
-      mode:
-        description: 'Execution mode'
-        required: true
-        default: 'live'
-        type: choice
-        options:
-          - live
-          - backtest
-          - both
-          - check
+      send_chart_on_signal:
+        description: "Kirim grafik backtest ke Telegram jika ada sinyal (true/false)"
+        required: false
+        default: "false"
 
 concurrency:
-  group: quantdesk-${{ github.event.inputs.desk || 'all' }}
+  group: synthetic-signal-bot-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  run-desks:
-    name: "QuantDesk (${{ matrix.desk }})"
+  run-signal-bot:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        desk: [tradfi, crypto]
+    timeout-minutes: 8
 
     steps:
-      - name: Check Desk Filter
-        id: filter
-        run: |
-          INPUT_DESK="${{ github.event.inputs.desk || 'all' }}"
-          if [ "$INPUT_DESK" = "all" ] || [ "$INPUT_DESK" = "${{ matrix.desk }}" ]; then
-            echo "run=true" >> $GITHUB_OUTPUT
-          else
-            echo "run=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: Checkout Repository
-        if: steps.filter.outputs.run == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python 3.11
-        if: steps.filter.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
+          python-version: "3.11"
+          cache: "pip"
 
-      - name: Install Dependencies
-        if: steps.filter.outputs.run == 'true'
+      - name: Install Python Dependencies
         run: |
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Restore Desk State & Calibration Cache
-        if: steps.filter.outputs.run == 'true'
-        uses: actions/cache@v4
+      - name: Restore SQLite State, Data Templates & Backtest Chart
+        uses: actions/cache/restore@v4
         with:
           path: |
-            trading_signals_${{ matrix.desk }}.db*
-            calibrated_params_${{ matrix.desk }}.json
-          key: quantdesk-state-${{ matrix.desk }}-${{ github.run_id }}
+            trading_signals.db
+            backtest_performance.png
+            data/
+          key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            quantdesk-state-${{ matrix.desk }}-
+            trading-state-${{ github.ref_name }}-
+            trading-state-
 
-      - name: Determine Mode
-        if: steps.filter.outputs.run == 'true'
-        id: mode
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "val=${{ github.event.inputs.mode }}" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.schedule }}" = "10 0 * * 0" ]; then
-            echo "val=backtest" >> $GITHUB_OUTPUT
-          else
-            echo "val=live" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Execute Desk (${{ matrix.desk }})
-        if: steps.filter.outputs.run == 'true'
+      - name: Run Synthetic Signal Bot (UTC)
         env:
-          BOT_DB_PATH: trading_signals_${{ matrix.desk }}.db
-          BOT_BALANCE: "10000.0"
-          BOT_RISK_SCALP: "0.50"
-          BOT_RISK_SWING: "0.75"
-          BOT_MAX_BUCKET_RISK: "1.00"
-          BOT_MAX_INST_RISK: "1.00"
+          TZ: "UTC"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          PUBLIC_DATA_BASE_URL: ${{ vars.PUBLIC_DATA_BASE_URL }}
+          WS_ENDPOINT_URL: ${{ vars.WS_ENDPOINT_URL }}
+          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '250.0' }}
+          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.0' }}
+          SEND_CHART_ON_SIGNAL: ${{ github.event.inputs.send_chart_on_signal || 'false' }}
         run: |
-          python bot_runner.py --desk ${{ matrix.desk }} --mode ${{ steps.mode.outputs.val }}
+          python bot.py
 
-      - name: Print Calibration Summary
-        if: steps.filter.outputs.run == 'true' && always()
-        run: |
-          if [ -f "calibrated_params_${{ matrix.desk }}.json" ]; then
-            echo "### QuantDesk (${{ matrix.desk }}) Calibration" >> $GITHUB_STEP_SUMMARY
-            echo '~~~json' >> $GITHUB_STEP_SUMMARY
-            cat "calibrated_params_${{ matrix.desk }}.json" >> $GITHUB_STEP_SUMMARY
-            echo '~~~' >> $GITHUB_STEP_SUMMARY
-            cat "calibrated_params_${{ matrix.desk }}.json"
-          fi
+      - name: Save SQLite State & Backtest Chart to Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            trading_signals.db
+            backtest_performance.png
+            data/
+          key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
 
-      - name: Upload Backtest Artifacts
-        if: steps.filter.outputs.run == 'true' && always()
+      - name: Upload State & Performance Chart Artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: quantdesk-${{ matrix.desk }}-artifacts
+          name: synthetic-bot-artifacts-${{ github.run_number }}
           path: |
-            calibrated_params_${{ matrix.desk }}.json
-            backtest_${{ matrix.desk }}_v4_1.png
+            trading_signals.db
+            backtest_performance.png
+          retention-days: 7
           if-no-files-found: ignore
