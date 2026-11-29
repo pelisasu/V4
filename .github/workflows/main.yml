@@ -1,4 +1,4 @@
-name: Synthetic Index Signal Bot (VOL_100 & VOL_88)
+name: Quant MT5 Headway Signal Bot (BTC, ETH, EURUSD, XAUUSD)
 
 on:
   schedule:
@@ -11,7 +11,7 @@ on:
         default: "false"
 
 concurrency:
-  group: synthetic-signal-bot-${{ github.ref }}
+  group: quant-headway-bot-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -40,21 +40,23 @@ jobs:
           path: |
             trading_signals.db
             backtest_performance.png
-          key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
+          key: quant-state-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            trading-state-${{ github.ref_name }}-
-            trading-state-
+            quant-state-${{ github.ref_name }}-
+            quant-state-
 
-      - name: Run Synthetic Signal Bot (UTC)
+      - name: Run Quantitative Signal Bot (UTC)
         env:
           TZ: "UTC"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          PUBLIC_DATA_BASE_URL: ${{ vars.PUBLIC_DATA_BASE_URL }}
-          WS_ENDPOINT_URL: ${{ vars.WS_ENDPOINT_URL }}
-          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '250.0' }}
-          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.0' }}
+          PUBLIC_DATA_BASE_URL: ""
+          ACCOUNT_TYPE: ${{ vars.ACCOUNT_TYPE || 'CENT' }}
+          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '28.24' }}
+          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
+          ENFORCE_OOS_GATE: ${{ vars.ENFORCE_OOS_GATE || 'true' }}
+          ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
           SEND_CHART_ON_SIGNAL: ${{ github.event.inputs.send_chart_on_signal || 'false' }}
         run: |
           python bot.py
@@ -66,13 +68,13 @@ jobs:
           path: |
             trading_signals.db
             backtest_performance.png
-          key: trading-state-${{ github.ref_name }}-${{ github.run_id }}
+          key: quant-state-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Upload State & Performance Chart Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: synthetic-bot-artifacts-${{ github.run_number }}
+          name: quant-bot-artifacts-${{ github.run_number }}
           path: |
             trading_signals.db
             backtest_performance.png
