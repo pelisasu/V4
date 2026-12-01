@@ -206,7 +206,7 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
         "primary_tf": "H1",
         "context_tf": "H4",
         "macro_tf": "H4",
-        "min_score": 70,
+        "min_score": 72,
         "cooldown_minutes": 240,
         "anti_flip_flop_minutes": 480,
         "sl_atr_mult": 1.80,
@@ -221,8 +221,8 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
         "entry_zone_max_pct": 0.0050,
         "grid_sl_mults": [1.60, 1.80, 2.00],
         "grid_tp1_rrs": [1.10, 1.20, 1.35],
-        "grid_min_scores": [68, 72],
-        "max_hold_bars": 36,
+        "grid_min_scores": [70, 74],
+        "max_hold_bars": 60,
         "cooldown_bars": 2,
         "require_eurusd_alignment": True,
     },
@@ -770,6 +770,10 @@ def _fetch_yahoo_chart_ohlcv(yahoo_sym: str, tf: str, timeout: float,
             "open": q["open"], "high": q["high"], "low": q["low"], "close": q["close"],
             "volume": q.get("volume", [0] * len(ts_list)),
         }).dropna(subset=["timestamp", "open", "high", "low", "close"])
+        if df.empty:
+            return None
+        raw_latest_close = float(df["close"].iloc[-1])
+
         if tf == "H4":
             df = (
                 df.set_index("timestamp")
@@ -783,8 +787,45 @@ def _fetch_yahoo_chart_ohlcv(yahoo_sym: str, tf: str, timeout: float,
                 last_open = df["timestamp"].iloc[-1].to_pydatetime()
                 if (utc_now() - last_open).total_seconds() < 14400 - 10:
                     df = df.iloc[:-1].reset_index(drop=True)
+        else:
+            # Deduplicate Yahoo unaligned intraday quote ticks (e.g. :16:02 V=0 H==L) onto tf_sec grid
+            tf_sec = TIMEFRAME_SECONDS[tf]
+            ts_sec_arr = _series_to_epoch_sec(df["timestamp"])
+            buckets: Dict[int, Dict[str, Any]] = {}
+            opens_a = df["open"].to_numpy(dtype=np.float64)
+            highs_a = df["high"].to_numpy(dtype=np.float64)
+            lows_a = df["low"].to_numpy(dtype=np.float64)
+            closes_a = df["close"].to_numpy(dtype=np.float64)
+            vols_a = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+            for k in range(len(df)):
+                t_sec = int(ts_sec_arr[k])
+                aligned_sec = (t_sec // tf_sec) * tf_sec
+                is_exact = (t_sec % tf_sec) == 0
+                o_k, h_k, l_k, c_k, v_k = float(opens_a[k]), float(highs_a[k]), float(lows_a[k]), float(closes_a[k]), float(vols_a[k])
+                prev = buckets.get(aligned_sec)
+                if prev is None:
+                    buckets[aligned_sec] = {
+                        "open": o_k, "high": h_k, "low": l_k, "close": c_k, "volume": v_k,
+                    }
+                elif not is_exact and v_k <= 0.0 and abs(h_k - l_k) <= EPS:
+                    continue
+                else:
+                    prev["high"] = max(prev["high"], h_k)
+                    prev["low"] = min(prev["low"], l_k)
+                    prev["close"] = c_k
+                    prev["volume"] += max(v_k, 0.0)
+            sorted_keys = sorted(buckets.keys())
+            df = pd.DataFrame({
+                "timestamp": pd.to_datetime(sorted_keys, unit="s", utc=True),
+                "open": [buckets[k]["open"] for k in sorted_keys],
+                "high": [buckets[k]["high"] for k in sorted_keys],
+                "low": [buckets[k]["low"] for k in sorted_keys],
+                "close": [buckets[k]["close"] for k in sorted_keys],
+                "volume": [buckets[k]["volume"] for k in sorted_keys],
+            })
+        df.attrs["raw_latest_close"] = raw_latest_close
         return df
-    except (KeyError, IndexError, TypeError):
+    except (KeyError, IndexError, TypeError, ValueError):
         return None
 
 
@@ -1116,8 +1157,18 @@ def _fetch_single_tf(
         abort_yahoo = False
         if live_bbo is not None and not raw_df.empty:
             spot_mid = (live_bbo[0] + live_bbo[1]) * 0.5
+            raw_close_attr = raw_df.attrs.get("raw_latest_close")
             clean_close = pd.to_numeric(raw_df["close"], errors="coerce").dropna()
-            if not clean_close.empty:
+            if isinstance(raw_close_attr, (int, float)) and math.isfinite(float(raw_close_attr)) and float(raw_close_attr) > 0:
+                last_gc = float(raw_close_attr)
+                diff = spot_mid - last_gc
+                max_basis = float(GLOBAL_CONFIG["max_basis_offset_usd"])
+                if abs(diff) <= max_basis:
+                    basis_adj = diff
+                else:
+                    failure_reasons.append(f"YAHOO_GC:BASIS_OUT_OF_RANGE({diff:+.2f})")
+                    abort_yahoo = True
+            elif not clean_close.empty:
                 last_gc = float(clean_close.iloc[-1])
                 diff = spot_mid - last_gc
                 max_basis = float(GLOBAL_CONFIG["max_basis_offset_usd"])
@@ -1369,10 +1420,12 @@ def get_closed_bar_index(df: pd.DataFrame, tf: str) -> int:
     if len(df) < 3:
         return len(df) - 1
     tf_sec = TIMEFRAME_SECONDS[tf]
-    last_ts = df["timestamp"].iloc[-1].to_pydatetime()
-    if (utc_now() - last_ts).total_seconds() < tf_sec - 5:
-        return len(df) - 2
-    return len(df) - 1
+    now_sec = int(utc_now().timestamp())
+    ts_sec_arr = _series_to_epoch_sec(df["timestamp"])
+    for idx in range(len(df) - 1, -1, -1):
+        if int(ts_sec_arr[idx]) + tf_sec <= now_sec - 5:
+            return idx
+    return 0
 
 
 def get_closed_context_pos(ctx_ts_sec: np.ndarray, primary_open_ts: pd.Timestamp,
@@ -1809,7 +1862,7 @@ def simulate_backtest_precomputed(
                         exit_bar = j
                         break
                     if h >= tp1:
-                        active_sl = max(active_sl, fill_entry + cost_half)
+                        active_sl = max(active_sl, fill_entry + 0.35 * risk_dist + cost_half)
                     elif h >= be_trigger_1r:
                         active_sl = max(active_sl, fill_entry - 0.25 * risk_dist)
                 else:
@@ -1822,7 +1875,7 @@ def simulate_backtest_precomputed(
                         exit_bar = j
                         break
                     if l <= tp1:
-                        active_sl = min(active_sl, fill_entry - cost_half)
+                        active_sl = min(active_sl, fill_entry - 0.35 * risk_dist - cost_half)
                     elif l <= be_trigger_1r:
                         active_sl = min(active_sl, fill_entry + 0.25 * risk_dist)
                 if j == last_j:
@@ -2126,7 +2179,7 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
                   edgecolor="#30363d", labelcolor="#c9d1d9")
 
     fig.suptitle(
-        f"XAUUSD V6.0 Zero-Lookahead Walk-Forward | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
+        f"XAUUSD V6.2 Zero-Lookahead Walk-Forward | {utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
         color="#f0f6fc", fontsize=11, fontweight="bold", y=0.99)
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     out_parent = Path(chart_path).parent
@@ -2232,6 +2285,11 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
     risk_dist = abs(float(sig["entry"]) - float(sig["sl"]))
     one_r_price = (float(sig["entry"]) + risk_dist) if sig["direction"] == "BUY" else (float(sig["entry"]) - risk_dist)
     one_r_str = format_price(one_r_price, digits)
+    tp1_lock_price = (
+        (float(sig["entry"]) + 0.35 * risk_dist) if sig["direction"] == "BUY"
+        else (float(sig["entry"]) - 0.35 * risk_dist)
+    )
+    tp1_lock_str = format_price(tp1_lock_price, digits)
     acct_type = GLOBAL_CONFIG["account_type"]
     balance = float(GLOBAL_CONFIG["account_balance_usd"])
     lot_val = float(sig["lot"])
@@ -2243,7 +2301,7 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
         exec_plan = ("🎯 <b>EKSEKUSI 0.01 LOT (SINGLE-SHOT)</b>\n"
                      f"  • CLOSE 100% di <b>TP2</b> ({tp2_str})\n"
                      f"  • Trail: +1.00R @ {one_r_str} → SL ke -0.25R\n"
-                     f"  • Trail: TP1 @ {tp1_str} → SL ke BE ({e_str})\n"
+                     f"  • Trail: TP1 @ {tp1_str} → SL lock +0.35R ({tp1_lock_str})\n"
                      f"  • TP3 ({tp3_str}) = target continuation (info)")
     else:
         w1, w2, w3 = sig["tp_weights"]
@@ -2305,7 +2363,7 @@ def _fetch_audit_stats_today(db: SignalDatabase) -> Dict[str, int]:
 def format_check_report(db: SignalDatabase) -> str:
     now = utc_now()
     lines: List[str] = [
-        f"📊 <b>BOT STATUS V6.0</b> | {now.strftime('%Y-%m-%d %H:%M UTC')}",
+        f"📊 <b>BOT STATUS V6.2</b> | {now.strftime('%Y-%m-%d %H:%M UTC')}",
         "━━━━━━━━━━━━━━━━━━━━━━━━",
         f"💵 Balance: <b>${GLOBAL_CONFIG['account_balance_usd']:.2f}</b> ({GLOBAL_CONFIG['account_type']})",
         f"📊 Risk/trade: {GLOBAL_CONFIG['risk_per_trade_pct']:.2f}% | Hard-cap: {GLOBAL_CONFIG['max_actual_risk_pct']:.2f}%",
@@ -2323,8 +2381,8 @@ def format_check_report(db: SignalDatabase) -> str:
     any_val = False
     for sym in SYMBOLS_CONFIG:
         for mode in MODE_CONFIG:
-            val_json = db.get_state(f"validation_v61_{sym}_{mode}")
-            val_ts = db.get_state(f"validation_v61_{sym}_{mode}_ts")
+            val_json = db.get_state(f"validation_v62_{sym}_{mode}")
+            val_ts = db.get_state(f"validation_v62_{sym}_{mode}_ts")
             if not val_json:
                 continue
             try:
@@ -2428,7 +2486,7 @@ def process_telegram_updates(db: SignalDatabase, auditor: ForensicAuditor) -> No
                 auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "ERROR", str(exc)[:150])
         elif cmd == "/start" and dedup_key not in handled_cmds:
             handled_cmds.add(dedup_key)
-            welcome = ("🤖 <b>XAUUSD Signal Bot V6.0</b>\n"
+            welcome = ("🤖 <b>XAUUSD Signal Bot V6.2</b>\n"
                        "Strategy: Zero-lookahead EURUSD macro + VWAP pullback\n"
                        "Perintah: /check atau /status")
             send_telegram_message(welcome, chat_id=chat_id)
@@ -2445,7 +2503,7 @@ def get_cached_validation(symbol: str, mode: str, db: SignalDatabase,
                           ttl_hours: Optional[int] = None) -> Optional[Dict[str, Any]]:
     if ttl_hours is None:
         ttl_hours = int(GLOBAL_CONFIG["validation_ttl_hours"])
-    cache_key = f"validation_v61_{symbol}_{mode}"
+    cache_key = f"validation_v62_{symbol}_{mode}"
     cached_ts = db.get_state(f"{cache_key}_ts")
     cached_json = db.get_state(cache_key)
     if cached_ts and cached_json:
@@ -2469,7 +2527,7 @@ def load_or_run_validation(
         if cached is not None:
             return cached, None
 
-    cache_key = f"validation_v61_{symbol}_{mode}"
+    cache_key = f"validation_v62_{symbol}_{mode}"
     try:
         live = optimize_and_validate(symbol, mode, primary_df, context_df, eurusd_df,
                                        sym_cfg, mode_cfg, auditor)
@@ -2792,7 +2850,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     logger.info("╔══════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD Signal Bot V6.1 BATTLE-READY (FORENSIC)      ║")
+    logger.info("║  XAUUSD Signal Bot V6.2 BATTLE-READY (FORENSIC)      ║")
     logger.info("║  Zero-Lookahead | Parallel Keep-Alive | Hard Guards  ║")
     logger.info("║  Account: %s | Balance: $%.2f",
                 GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
