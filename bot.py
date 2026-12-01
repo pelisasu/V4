@@ -181,48 +181,50 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
         "primary_tf": "M15",
         "context_tf": "H1",
         "macro_tf": "H4",
-        "min_score": 78,
+        "min_score": 70,
         "cooldown_minutes": 60,
         "anti_flip_flop_minutes": 120,
-        "sl_atr_mult": 1.20,
-        "max_sl_atr_mult": 1.80,
-        "tp_rr": (0.80, 1.50, 2.50),
-        "tp_weights": (0.40, 0.35, 0.25),
-        "min_adx": 22.0,
-        "min_er": 0.30,
-        "vwap_proximity_atr": 0.50,
-        "vwap_max_dist_atr": 1.30,
-        "entry_zone_atr_mult": 0.20,
-        "entry_zone_max_pct": 0.0030,
-        "grid_sl_mults": [1.10, 1.20, 1.40],
-        "grid_tp1_rrs": [0.75, 0.85, 1.00],
-        "grid_min_scores": [78, 82],
-        "max_hold_bars": 16,
+        "sl_atr_mult": 1.50,
+        "max_sl_atr_mult": 2.20,
+        "tp_rr": (1.00, 1.80, 2.80),
+        "tp_weights": (0.35, 0.40, 0.25),
+        "min_adx": 18.0,
+        "min_er": 0.22,
+        "vwap_proximity_atr": 0.90,
+        "vwap_max_dist_atr": 1.85,
+        "entry_zone_atr_mult": 0.25,
+        "entry_zone_max_pct": 0.0035,
+        "grid_sl_mults": [1.30, 1.50, 1.70],
+        "grid_tp1_rrs": [0.95, 1.05, 1.20],
+        "grid_min_scores": [68, 72],
+        "max_hold_bars": 24,
         "cooldown_bars": 2,
+        "require_eurusd_alignment": False,
     },
     "SWING": {
         "label": "SWING",
         "primary_tf": "H1",
         "context_tf": "H4",
         "macro_tf": "H4",
-        "min_score": 78,
+        "min_score": 70,
         "cooldown_minutes": 240,
         "anti_flip_flop_minutes": 480,
         "sl_atr_mult": 1.80,
         "max_sl_atr_mult": 2.40,
-        "tp_rr": (1.00, 2.00, 3.50),
-        "tp_weights": (0.40, 0.35, 0.25),
-        "min_adx": 22.0,
-        "min_er": 0.30,
-        "vwap_proximity_atr": 0.60,
-        "vwap_max_dist_atr": 1.40,
+        "tp_rr": (1.20, 2.20, 3.60),
+        "tp_weights": (0.35, 0.40, 0.25),
+        "min_adx": 18.0,
+        "min_er": 0.22,
+        "vwap_proximity_atr": 0.85,
+        "vwap_max_dist_atr": 1.85,
         "entry_zone_atr_mult": 0.25,
         "entry_zone_max_pct": 0.0050,
         "grid_sl_mults": [1.60, 1.80, 2.00],
-        "grid_tp1_rrs": [0.90, 1.00, 1.15],
-        "grid_min_scores": [78, 82],
+        "grid_tp1_rrs": [1.10, 1.20, 1.35],
+        "grid_min_scores": [68, 72],
         "max_hold_bars": 36,
         "cooldown_bars": 2,
+        "require_eurusd_alignment": True,
     },
 }
 
@@ -330,11 +332,10 @@ def is_market_open(market_type: str, now_dt: Optional[datetime] = None) -> Tuple
 
 
 def is_scalp_session_liquid(market_type: str, mode_label: str, dt_utc: datetime) -> bool:
-    """SCALP restricted to London open (07:00-10:00) + NY morning (13:00-15:30 UTC)."""
+    """SCALP restricted to active London + NY overlap liquidity (07:00-17:00 UTC)."""
     if market_type == "CRYPTO_24_7" or mode_label != "SCALP":
         return True
-    hm = (dt_utc.hour, dt_utc.minute)
-    return ((7, 0) <= hm <= (10, 0)) or ((13, 0) <= hm <= (15, 30))
+    return 7 <= dt_utc.hour < 17
 
 
 def round_to_tick(price: float, tick_size: float, digits: int) -> float:
@@ -1057,15 +1058,28 @@ def _fetch_eurusd_h4(db: SignalDatabase, auditor: ForensicAuditor) -> Optional[p
     return compute_indicators(clean, tick_size=float(cfg["tick_size"]))
 
 
+def _series_to_epoch_sec(ts_series: pd.Series) -> np.ndarray:
+    """Pandas 1.x/2.x/3.x unit-independent UTC epoch seconds array (int64)."""
+    utc_s = pd.to_datetime(ts_series, utc=True)
+    epoch = pd.Timestamp("1970-01-01T00:00:00Z")
+    return ((utc_s - epoch) // pd.Timedelta(seconds=1)).to_numpy(dtype=np.int64)
+
+
+def _ts_to_epoch_sec(ts: pd.Timestamp) -> int:
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return int(ts.timestamp())
+
+
 def classify_eurusd_bias(eurusd_df: Optional[pd.DataFrame], bar_ts: pd.Timestamp, primary_tf: str) -> str:
     """
-    ZERO-LOOKAHEAD: Uses get_closed_context_pos so EURUSD H4 bar must have closed
-    at or before the primary bar's close time!
+    ZERO-LOOKAHEAD: Uses get_closed_context_pos with unit-independent epoch seconds
+    so EURUSD H4 bar must have closed at or before the primary bar's close time!
     """
     if eurusd_df is None or eurusd_df.empty:
         return "RANGE"
-    eur_ts_ns = eurusd_df["timestamp"].astype("int64").to_numpy()
-    idx = get_closed_context_pos(eur_ts_ns, bar_ts, primary_tf, "H4")
+    eur_ts_sec = _series_to_epoch_sec(eurusd_df["timestamp"])
+    idx = get_closed_context_pos(eur_ts_sec, bar_ts, primary_tf, "H4")
     if idx < 30:
         return "RANGE"
     return classify_row_bias(eurusd_df.iloc[idx])
@@ -1326,13 +1340,13 @@ def analyze_structure_arrays(
 def classify_regime_vals(adx: float, atr: float, atr_rank: float,
                          c_range: float, er20: float, vr4: float, tstat: float) -> str:
     abs_t = abs(tstat)
-    if atr_rank > 0.95 or c_range > 3.3 * atr:
+    if atr_rank > 0.96 or c_range > 3.5 * atr:
         return "HIGH_VOL_SPIKE"
-    if (er20 < 0.20 and vr4 < 0.85) or (adx < 16.0 and abs_t < 1.3):
+    if (er20 < 0.16 and vr4 < 0.85) or (adx < 14.0 and abs_t < 1.0):
         return "CHOPPY"
     if atr_rank > 0.62 and er20 >= 0.30 and vr4 >= 1.05 and abs_t >= 2.0:
         return "BREAKOUT"
-    if adx >= 18.0 and er20 >= 0.25 and abs_t >= 1.8:
+    if adx >= 18.0 and er20 >= 0.22 and abs_t >= 1.5:
         return "TREND"
     return "RANGE"
 
@@ -1361,13 +1375,14 @@ def get_closed_bar_index(df: pd.DataFrame, tf: str) -> int:
     return len(df) - 1
 
 
-def get_closed_context_pos(ctx_ts_ns: np.ndarray, primary_open_ts: pd.Timestamp,
+def get_closed_context_pos(ctx_ts_sec: np.ndarray, primary_open_ts: pd.Timestamp,
                            primary_tf: str, context_tf: str) -> int:
-    cutoff_open_ns = (
-        primary_open_ts.value
-        + (TIMEFRAME_SECONDS[primary_tf] - TIMEFRAME_SECONDS[context_tf]) * 1_000_000_000
+    cutoff_open_sec = (
+        _ts_to_epoch_sec(primary_open_ts)
+        + TIMEFRAME_SECONDS[primary_tf]
+        - TIMEFRAME_SECONDS[context_tf]
     )
-    return int(np.searchsorted(ctx_ts_ns, cutoff_open_ns, side="right")) - 1
+    return int(np.searchsorted(ctx_ts_sec, cutoff_open_sec, side="right")) - 1
 
 
 # ==============================================================================
@@ -1399,6 +1414,7 @@ def evaluate_setup_core(
         vals["adx14"], vals["atr14"], vals["atr_rank"], vals["zscore20"],
         vals["vol_z20"], vals["vwap_dist_atr"], vals["er20"], vals["vr4"],
         vals["slope_tstat20"], vals["ema9"], vals["ema21"], vals["ema50"],
+        vals["rvwap24"], vals["high"], vals["low"],
         vals["close"], vals["open"], vals["candle_range"], vals["lower_wick"], vals["upper_wick"],
     )
     if not all(math.isfinite(x) for x in required_nums):
@@ -1415,6 +1431,8 @@ def evaluate_setup_core(
     vr4 = vals["vr4"]
     tstat = vals["slope_tstat20"]
     ema9, ema21, ema50 = vals["ema9"], vals["ema21"], vals["ema50"]
+    rvwap24 = vals["rvwap24"]
+    high_p, low_p = vals["high"], vals["low"]
     close_p, open_p = vals["close"], vals["open"]
     lower_wick, upper_wick, candle_range = vals["lower_wick"], vals["upper_wick"], vals["candle_range"]
 
@@ -1441,88 +1459,87 @@ def evaluate_setup_core(
 
     best_eval: Optional[Dict[str, Any]] = None
     proximity = float(mode_cfg["vwap_proximity_atr"])
+    require_eur = bool(mode_cfg.get("require_eurusd_alignment", False))
 
     for direction in ("BUY", "SELL"):
         score = 0
         if direction == "BUY":
             if struct["bos"] == "BULL_BOS" or struct["choch"] == "BULL_CHOCH":
-                score += 30 if struct["fresh_break"] else 22
+                score += 28 if struct["fresh_break"] else 22
             elif struct["bias"] == "BULL":
-                score += 15
+                score += 18
             elif struct["bias"] == "RANGE":
-                score += 5
+                score += 10
             else:
                 continue
 
-            if ema9 > ema21 > ema50 and tstat >= 2.0 and close_p > ema50:
-                score += 25
-            elif ema9 > ema21 and tstat >= 1.5:
-                score += 15
-            elif close_p > ema50 and tstat > 0.5:
-                score += 8
+            if ema9 > ema21 > ema50 and tstat >= 1.4 and close_p > ema50:
+                score += 24
+            elif ema9 > ema21 and close_p > ema50:
+                score += 18
+            elif close_p > ema50 and ema21 > ema50:
+                score += 12
             else:
                 continue
 
-            if vwap_dist_atr > proximity:
+            near_vwap = vwap_dist_atr <= proximity
+            touched_value = low_p <= max(rvwap24, ema21) + 0.30 * atr
+            if not near_vwap and not touched_value:
                 continue
-            if close_p <= open_p and (lower_wick / max(candle_range, EPS)) < 0.35:
-                continue
-
-            if eurusd_bias == "BULL":
-                score += 15
-            elif eurusd_bias == "RANGE":
-                score += 8
-            else:
+            if close_p <= open_p and (lower_wick / max(candle_range, EPS)) < 0.28:
                 continue
 
             if context_bias == "BEAR":
                 continue
-            score += 10 if context_bias == "BULL" else 5
+            score += 18 if context_bias == "BULL" else 9
+
+            if require_eur and eurusd_bias == "BEAR":
+                continue
+            score += 14 if eurusd_bias == "BULL" else (8 if eurusd_bias == "RANGE" else 0)
         else:
             if struct["bos"] == "BEAR_BOS" or struct["choch"] == "BEAR_CHOCH":
-                score += 30 if struct["fresh_break"] else 22
+                score += 28 if struct["fresh_break"] else 22
             elif struct["bias"] == "BEAR":
-                score += 15
+                score += 18
             elif struct["bias"] == "RANGE":
-                score += 5
+                score += 10
             else:
                 continue
 
-            if ema9 < ema21 < ema50 and tstat <= -2.0 and close_p < ema50:
-                score += 25
-            elif ema9 < ema21 and tstat <= -1.5:
-                score += 15
-            elif close_p < ema50 and tstat < -0.5:
-                score += 8
+            if ema9 < ema21 < ema50 and tstat <= -1.4 and close_p < ema50:
+                score += 24
+            elif ema9 < ema21 and close_p < ema50:
+                score += 18
+            elif close_p < ema50 and ema21 < ema50:
+                score += 12
             else:
                 continue
 
-            if vwap_dist_atr < -proximity:
+            near_vwap = vwap_dist_atr >= -proximity
+            touched_value = high_p >= min(rvwap24, ema21) - 0.30 * atr
+            if not near_vwap and not touched_value:
                 continue
-            if close_p >= open_p and (upper_wick / max(candle_range, EPS)) < 0.35:
-                continue
-
-            if eurusd_bias == "BEAR":
-                score += 15
-            elif eurusd_bias == "RANGE":
-                score += 8
-            else:
+            if close_p >= open_p and (upper_wick / max(candle_range, EPS)) < 0.28:
                 continue
 
             if context_bias == "BULL":
                 continue
-            score += 10 if context_bias == "BEAR" else 5
+            score += 18 if context_bias == "BEAR" else 9
+
+            if require_eur and eurusd_bias == "BULL":
+                continue
+            score += 14 if eurusd_bias == "BEAR" else (8 if eurusd_bias == "RANGE" else 0)
 
         if abs_vwap <= proximity:
-            score += 20
-        elif abs_vwap <= proximity * 1.6:
-            score += 12
+            score += 14
+        elif abs_vwap <= vwap_max * 0.85:
+            score += 9
         else:
-            score += 5
+            score += 4
 
-        if vol_z >= 0.3:
-            score += 5
-        elif vol_z >= 0.0:
+        if vol_z >= 0.2:
+            score += 4
+        elif vol_z >= -0.2:
             score += 2
 
         score = min(100, score)
@@ -1574,7 +1591,7 @@ def evaluate_setup_core(
     else:
         struct_dist = (float(struct["last_swing_high"]) - entry) + (0.20 * atr)
 
-    if struct_dist > max_sl_dist * 1.15:
+    if struct_dist > max_sl_dist * 1.35:
         return {"decision": "NO_SIGNAL", "reason": "STRUCTURAL_SL_TOO_WIDE",
                 "regime": regime, "score": score, "zscore": zscore, "er": er20}
 
@@ -1642,8 +1659,8 @@ def evaluate_setup_at_index(
     vals = {
         k: float(row[k]) for k in (
             "adx14", "atr14", "atr_rank", "zscore20", "vol_z20", "vwap_dist_atr",
-            "er20", "vr4", "slope_tstat20", "ema9", "ema21", "ema50",
-            "close", "open", "candle_range", "lower_wick", "upper_wick",
+            "er20", "vr4", "slope_tstat20", "ema9", "ema21", "ema50", "rvwap24",
+            "high", "low", "close", "open", "candle_range", "lower_wick", "upper_wick",
         )
     }
     struct = analyze_structure_arrays(
@@ -1673,10 +1690,10 @@ def _precompute_bt_context(
     opens = primary_df["open"].to_numpy(dtype=np.float64)
     ts_series = primary_df["timestamp"]
 
-    ctx_ts_ns = context_df["timestamp"].astype("int64").to_numpy()
+    ctx_ts_sec = _series_to_epoch_sec(context_df["timestamp"])
     ctx_biases = [classify_row_bias(context_df.iloc[k]) for k in range(len(context_df))]
 
-    eur_ts_ns = eurusd_df["timestamp"].astype("int64").to_numpy() if eurusd_df is not None else None
+    eur_ts_sec = _series_to_epoch_sec(eurusd_df["timestamp"]) if eurusd_df is not None else None
     eur_biases = (
         [classify_row_bias(eurusd_df.iloc[k]) for k in range(len(eurusd_df))]
         if eurusd_df is not None else []
@@ -1685,8 +1702,8 @@ def _precompute_bt_context(
     cols = {
         k: primary_df[k].to_numpy(dtype=np.float64)
         for k in ("adx14", "atr14", "atr_rank", "zscore20", "vol_z20", "vwap_dist_atr",
-                  "er20", "vr4", "slope_tstat20", "ema9", "ema21", "ema50",
-                  "close", "open", "candle_range", "lower_wick", "upper_wick")
+                  "er20", "vr4", "slope_tstat20", "ema9", "ema21", "ema50", "rvwap24",
+                  "high", "low", "close", "open", "candle_range", "lower_wick", "upper_wick")
     }
 
     structs: List[Optional[Dict[str, Any]]] = [None] * n
@@ -1700,14 +1717,14 @@ def _precompute_bt_context(
         bar_liquid[idx] = is_scalp_session_liquid("METALS_5D", mode_cfg["label"], bar_ts.to_pydatetime())
         if not bar_liquid[idx]:
             continue
-        c_pos = get_closed_context_pos(ctx_ts_ns, bar_ts, p_tf, c_tf)
+        c_pos = get_closed_context_pos(ctx_ts_sec, bar_ts, p_tf, c_tf)
         if c_pos < 30:
             continue
         bar_ctx_ok[idx] = True
         bar_ctx_bias[idx] = ctx_biases[c_pos]
-        if eur_ts_ns is not None:
+        if eur_ts_sec is not None:
             # ZERO-LOOKAHEAD: H4 macro bar must be closed!
-            e_pos = get_closed_context_pos(eur_ts_ns, bar_ts, p_tf, "H4")
+            e_pos = get_closed_context_pos(eur_ts_sec, bar_ts, p_tf, "H4")
             bar_eur_bias[idx] = eur_biases[e_pos] if e_pos >= 30 else "RANGE"
         structs[idx] = analyze_structure_arrays(highs, lows, closes, idx)
 
@@ -2306,8 +2323,8 @@ def format_check_report(db: SignalDatabase) -> str:
     any_val = False
     for sym in SYMBOLS_CONFIG:
         for mode in MODE_CONFIG:
-            val_json = db.get_state(f"validation_{sym}_{mode}")
-            val_ts = db.get_state(f"validation_{sym}_{mode}_ts")
+            val_json = db.get_state(f"validation_v61_{sym}_{mode}")
+            val_ts = db.get_state(f"validation_v61_{sym}_{mode}_ts")
             if not val_json:
                 continue
             try:
@@ -2428,7 +2445,7 @@ def get_cached_validation(symbol: str, mode: str, db: SignalDatabase,
                           ttl_hours: Optional[int] = None) -> Optional[Dict[str, Any]]:
     if ttl_hours is None:
         ttl_hours = int(GLOBAL_CONFIG["validation_ttl_hours"])
-    cache_key = f"validation_{symbol}_{mode}"
+    cache_key = f"validation_v61_{symbol}_{mode}"
     cached_ts = db.get_state(f"{cache_key}_ts")
     cached_json = db.get_state(cache_key)
     if cached_ts and cached_json:
@@ -2452,7 +2469,7 @@ def load_or_run_validation(
         if cached is not None:
             return cached, None
 
-    cache_key = f"validation_{symbol}_{mode}"
+    cache_key = f"validation_v61_{symbol}_{mode}"
     try:
         live = optimize_and_validate(symbol, mode, primary_df, context_df, eurusd_df,
                                        sym_cfg, mode_cfg, auditor)
@@ -2568,7 +2585,7 @@ def run_symbol_mode(
         return None
 
     if not is_scalp_session_liquid(sym_cfg["market_type"], mode, bar_ts_py):
-        window = "07:00-10:00 & 13:00-15:30 UTC" if mode == "SCALP" else "24/5"
+        window = "07:00-17:00 UTC" if mode == "SCALP" else "24/5"
         auditor.log("SESSION", symbol, mode, p_tf, "SKIP",
                     f"KILLZONE_FILTER (bar={bar_ts_py.strftime('%H:%M UTC')}, window={window})")
         db.set_state(last_eval_key, bar_ts_iso)
@@ -2576,8 +2593,8 @@ def run_symbol_mode(
 
     context_df = compute_indicators(frames[c_tf], tick_size)
     try:
-        ctx_ts_ns = context_df["timestamp"].astype("int64").to_numpy()
-        ctx_pos = get_closed_context_pos(ctx_ts_ns, bar_ts, p_tf, c_tf)
+        ctx_ts_sec = _series_to_epoch_sec(context_df["timestamp"])
+        ctx_pos = get_closed_context_pos(ctx_ts_sec, bar_ts, p_tf, c_tf)
         if ctx_pos < 30:
             return None
         ctx_bias = classify_row_bias(context_df.iloc[ctx_pos])
@@ -2775,7 +2792,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     logger.info("╔══════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD Signal Bot V6.0 BATTLE-READY (FORENSIC)      ║")
+    logger.info("║  XAUUSD Signal Bot V6.1 BATTLE-READY (FORENSIC)      ║")
     logger.info("║  Zero-Lookahead | Parallel Keep-Alive | Hard Guards  ║")
     logger.info("║  Account: %s | Balance: $%.2f",
                 GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
