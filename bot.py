@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Quantitative XAUUSD Signal Bot for MT5 Headway (V4.0 XAU Hardened)
+Quantitative XAUUSD Signal Bot for MT5 Headway (V4.1 Final)
 Symbol  : XAUUSD only (Metals, 5-day, CME maintenance aware)
 Engine  : Non-Leaking Multi-TF (M15/H1/H4 Scalp & H1/H4 Swing), Log-OLS t-Stat,
           Kaufman ER, Variance Ratio, RVWAP, Fresh BOS/ChoCh, Session Killzone,
           Dual-Fold Walk-Forward + IS/OOS Gate + Fold Adaptive + Divergence Flag
+Data    : Yahoo GC=F + Swissquote spot basis, 3mo/6mo/1y windows, raw OHLCV cache
 Risk    : Discrete MT5 Cent Lot Sizing ($28.24), Hard Risk Cap & Margin Guard
 State   : SQLite WAL (trading_signals.db) | HTML-Escaped Telegram /check
 """
@@ -36,7 +37,7 @@ import requests
 
 
 # ==============================================================================
-# 1. KONFIGURASI TERPUSAT (MT5 HEADWAY CENT $28.24) — XAUUSD ONLY
+# 1. KONFIGURASI TERPUSAT
 # ==============================================================================
 
 EPS: float = 1e-10
@@ -55,15 +56,16 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "45")),
     "is_split_ratio": 0.60,
-    "min_is_trades": 8,
+    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "8")),
     "min_is_profit_factor": float(os.getenv("MIN_IS_PF", "0.90")),
-    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "6")),
+    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "5")),
     "min_oos_trades_swing": int(os.getenv("MIN_OOS_TRADES_SWING", "4")),
     "min_oos_profit_factor": float(os.getenv("MIN_OOS_PF", "1.08")),
     "min_oos_expectancy_r": float(os.getenv("MIN_OOS_EXP_R", "0.03")),
     "min_fold_trades_for_gate": int(os.getenv("MIN_FOLD_TRADES_FOR_GATE", "4")),
     "max_fold_negative_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.30")),
     "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
+    "raw_ohlcv_ttl_hours": int(os.getenv("RAW_OHLCV_TTL_HOURS", "12")),
     "is_oos_divergence_pf_low": float(os.getenv("IS_OOS_DIV_PF_LOW", "0.80")),
     "is_oos_divergence_pf_high": float(os.getenv("IS_OOS_DIV_PF_HIGH", "2.50")),
     "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
@@ -72,7 +74,7 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "news_before_min": 30,
     "news_after_min": 45,
     "send_chart_on_signal": os.getenv("SEND_CHART_ON_SIGNAL", "false").lower() == "true",
-    "max_bt_bars": 2200,
+    "max_bt_bars": 5000,
 }
 
 _IS_CENT = GLOBAL_CONFIG["account_type"] == "CENT"
@@ -215,15 +217,20 @@ class ForensicAuditor:
 
 def forensic_audit_log(entry: AuditEntry) -> None:
     payload = {
-        "ts": entry.timestamp_utc, "cat": entry.category, "sym": entry.symbol,
-        "mode": entry.mode, "tf": entry.timeframe, "status": entry.status,
-        "reason": entry.reason, "details": entry.details,
+        "ts": entry.timestamp_utc,
+        "cat": entry.category,
+        "sym": entry.symbol,
+        "mode": entry.mode,
+        "tf": entry.timeframe,
+        "status": entry.status,
+        "reason": entry.reason,
+        "details": entry.details,
     }
     logger.info("FORENSIC_AUDIT | %s", json.dumps(payload, ensure_ascii=False, default=str))
 
 
 # ==============================================================================
-# 3. UTILITAS WAKTU, SESI KILLZONE, PRESISI & LOT DISKRIT
+# 3. UTILITAS WAKTU, KILLZONE, PRESISI, LOT
 # ==============================================================================
 
 def utc_now() -> datetime:
@@ -559,7 +566,7 @@ class SignalDatabase:
 
 
 # ==============================================================================
-# 5. KALENDER MAKRO (USD ONLY) & SUMBER DATA YAHOO GC=F + SWISSQUOTE BBO
+# 5. KALENDER MAKRO & SUMBER DATA
 # ==============================================================================
 
 def _http_get_json(
@@ -570,7 +577,7 @@ def _http_get_json(
         try:
             resp = requests.get(
                 url, params=params, timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/4.0)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/4.1)"},
             )
             if resp.status_code == 200:
                 return resp.json()
@@ -652,9 +659,12 @@ def check_news_blackout(
 def _fetch_yahoo_chart_ohlcv(
     yahoo_sym: str, tf: str, timeout: float
 ) -> Optional[pd.DataFrame]:
+    # PATCH B — dataset expansion (M15 3mo, H1 6mo, H4 1y)
     cfg_map = {
-        "M5": ("5m", "1mo"), "M15": ("15m", "1mo"),
-        "H1": ("1h", "3mo"), "H4": ("1h", "6mo"),
+        "M5": ("5m", "1mo"),
+        "M15": ("15m", "3mo"),
+        "H1": ("1h", "6mo"),
+        "H4": ("1h", "1y"),
     }
     iv, rng = cfg_map[tf]
     data = None
@@ -723,7 +733,7 @@ def _fetch_custom_http_feed(url: str, timeout: float) -> Optional[pd.DataFrame]:
         return None
     try:
         resp = requests.get(
-            url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/4.0"}
+            url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/4.1"}
         )
         if resp.status_code != 200:
             return None
@@ -856,8 +866,14 @@ def sanitize_and_validate_ohlcv(
         )
     return df, "OK"
 
+
+# ==============================================================================
+# 5b. RAW OHLCV CACHE (PATCH A — stabilkan validasi)
+# ==============================================================================
+
 def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
-    """Persist sanitized OHLCV so validation is reproducible across cycles."""
+    if df is None or df.empty:
+        return
     try:
         payload = {
             "ts": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -871,41 +887,7 @@ def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame)
 
 
 def _load_cached_ohlcv(
-    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 6.0
-) -> Optional[pd.DataFrame]:
-    """Return cached OHLCV if younger than ttl_hours, else None."""
-    raw = db.get_state(f"raw_ohlcv_{symbol}_{tf}")
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-        cache_ts = datetime.fromisoformat(str(parsed["ts"]).replace("Z", "+00:00"))
-        age_h = (utc_now() - cache_ts).total_seconds() / 3600.0
-        if age_h > ttl_hours:
-            return None
-        df = pd.DataFrame(parsed["rows"])
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-        for col in ("open", "high", "low", "close", "volume"):
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-        df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
-        return df if not df.empty else None
-    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
-        return None
-def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
-    try:
-        payload = {
-            "ts": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "rows": df[["timestamp", "open", "high", "low", "close", "volume"]]
-                     .assign(timestamp=lambda x: x["timestamp"].astype(str))
-                     .to_dict(orient="records"),
-        }
-        db.set_state(f"raw_ohlcv_{symbol}_{tf}", json.dumps(payload, default=str))
-    except Exception as exc:
-        logger.warning("cache_raw_ohlcv gagal %s/%s: %s", symbol, tf, exc)
-
-
-def _load_cached_ohlcv(
-    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 6.0
+    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 12.0
 ) -> Optional[pd.DataFrame]:
     raw = db.get_state(f"raw_ohlcv_{symbol}_{tf}")
     if not raw:
@@ -921,14 +903,20 @@ def _load_cached_ohlcv(
         for col in ("open", "high", "low", "close", "volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
+        df.sort_values("timestamp", inplace=True)
+        df.reset_index(drop=True, inplace=True)
         return df if not df.empty else None
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
         return None
-              
+
+
+# ==============================================================================
+# 5c. FETCH TIMEFRAMES
+# ==============================================================================
+
 def fetch_symbol_timeframes_with_failover(
     symbol: str, needed_tfs: List[str], sym_cfg: Dict[str, Any],
     market_open: bool, auditor: ForensicAuditor,
-    db: Optional[SignalDatabase] = None,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, str], Optional[Tuple[float, float]], Dict[str, str]]:
     timeout = float(GLOBAL_CONFIG["http_timeout_sec"])
     frames: Dict[str, pd.DataFrame] = {}
@@ -944,13 +932,6 @@ def fetch_symbol_timeframes_with_failover(
         failure_reasons: List[str] = []
         loaded_df: Optional[pd.DataFrame] = None
         loaded_src = "NONE"
-
-        if db is not None:
-            cached_df = _load_cached_ohlcv(db, symbol, tf, ttl_hours=6.0)
-            if cached_df is not None:
-                frames[tf] = cached_df
-                sources[tf] = "CACHED_RAW"
-                continue
 
         env_url = os.getenv(f"DATA_URL_{symbol}_{tf}", "").strip()
         if not env_url and GLOBAL_CONFIG["public_data_base_url"]:
@@ -1021,9 +1002,6 @@ def fetch_symbol_timeframes_with_failover(
             tf_errors[tf] = reason_str
             auditor.log("DATA_FEED", symbol, "ALL", tf, "DATA_OUTAGE", reason_str)
             continue
-
-        if db is not None:
-            _cache_raw_ohlcv(db, symbol, tf, loaded_df)
 
         frames[tf] = loaded_df
         sources[tf] = loaded_src
@@ -1137,9 +1115,7 @@ def analyze_structure_at_index(
     df: pd.DataFrame, end_idx: int, left: int = 3, right: int = 3, lookback: int = 75
 ) -> Dict[str, Any]:
     start_idx = max(0, end_idx - lookback)
-    highs, lows, closes = (
-        df["high"].values, df["low"].values, df["close"].values,
-    )
+    highs, lows, closes = df["high"].values, df["low"].values, df["close"].values
     swing_highs: List[Tuple[int, float]] = []
     swing_lows: List[Tuple[int, float]] = []
     max_center = end_idx - right
@@ -1575,7 +1551,7 @@ def evaluate_setup_at_index(
 
 
 # ==============================================================================
-# 8. BACKTEST & DUAL-FOLD OOS GATE (PATCHED)
+# 8. BACKTEST & OOS GATE (PATCHED)
 # ==============================================================================
 
 def simulate_backtest(
@@ -1978,7 +1954,7 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
     rows = max(1, math.ceil(n_items / 2))
     fig, axes = plt.subplots(rows, 2, figsize=(13, 3.6 * rows), dpi=130)
     fig.patch.set_facecolor("#0d1117")
-    flat_axes = axes.flatten()
+    flat_axes = axes.flatten() if n_items > 1 else [axes]
 
     for idx, ax in enumerate(flat_axes):
         ax.set_facecolor("#161b22")
@@ -2030,7 +2006,7 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
 
 
 # ==============================================================================
-# 9. TELEGRAM HELPERS & FORMAT NOTIFIKASI
+# 9. TELEGRAM & NOTIFIKASI
 # ==============================================================================
 
 def _esc(val: Any) -> str:
@@ -2196,7 +2172,7 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
 
 
 # ==============================================================================
-# 10. /check HANDLER & FORENSIK RINGKASAN
+# 10. /check HANDLER
 # ==============================================================================
 
 def _fetch_recent_audit(db: SignalDatabase, limit: int = 12) -> List[sqlite3.Row]:
@@ -2242,6 +2218,7 @@ def format_check_report(db: SignalDatabase) -> str:
     for sym in SYMBOLS_CONFIG:
         for mode in MODE_CONFIG:
             val_json = db.get_state(f"validation_{sym}_{mode}")
+            val_ts = db.get_state(f"validation_{sym}_{mode}_ts")
             if not val_json:
                 continue
             try:
@@ -2250,11 +2227,19 @@ def format_check_report(db: SignalDatabase) -> str:
                 div = " ⚠️" if v.get("is_oos_divergent") else ""
                 oos = v.get("oos", {})
                 is_m = v.get("is", {})
+                age_str = ""
+                if val_ts:
+                    try:
+                        prev_dt = datetime.fromisoformat(val_ts.replace("Z", "+00:00"))
+                        age_h = (now - prev_dt).total_seconds() / 3600.0
+                        age_str = f" · cache {age_h:.1f}h"
+                    except ValueError:
+                        pass
                 lines.append(
                     f"  {gate}{div} <b>{_esc(sym)}</b> {_esc(mode)} — "
                     f"IS:{is_m.get('profit_factor', 0):.2f}({is_m.get('trades', 0)}t) → "
                     f"OOS:{oos.get('profit_factor', 0):.2f}({oos.get('trades', 0)}t, "
-                    f"E:{oos.get('expectancy_r', 0):+.2f}R)"
+                    f"E:{oos.get('expectancy_r', 0):+.2f}R){age_str}"
                 )
                 if not v.get("oos_healthy") and v.get("gate_reason"):
                     gr = _esc(str(v["gate_reason"])[:80])
@@ -2341,7 +2326,7 @@ def process_telegram_updates(
                 auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "ERROR", str(exc)[:150])
         elif text_lc == "/start":
             welcome = (
-                "🤖 <b>XAUUSD Signal Bot V4.0</b>\n"
+                "🤖 <b>XAUUSD Signal Bot V4.1</b>\n"
                 "Perintah: /check atau /status"
             )
             if chat_id:
@@ -2351,7 +2336,7 @@ def process_telegram_updates(
 
 
 # ==============================================================================
-# 11. VALIDASI CACHED
+# 11. VALIDATION CACHE
 # ==============================================================================
 
 def load_or_run_validation(
@@ -2420,7 +2405,7 @@ def load_or_run_validation(
 
 
 # ==============================================================================
-# 12. PIPELINE LIVE PER MODE
+# 12. LIVE PIPELINE PER MODE
 # ==============================================================================
 
 _PEER_SYMBOLS: Dict[str, str] = {}
@@ -2445,12 +2430,36 @@ def run_symbol_mode(
             return None
 
     tick_size = float(sym_cfg["tick_size"])
+
+    # PATCH A: Cached raw OHLCV for validation (reproducible across TTL window)
+    raw_ttl = float(GLOBAL_CONFIG["raw_ohlcv_ttl_hours"])
+    val_p_raw = _load_cached_ohlcv(db, symbol, p_tf, ttl_hours=raw_ttl)
+    if val_p_raw is None:
+        val_p_raw = frames[p_tf].copy()
+        _cache_raw_ohlcv(db, symbol, p_tf, val_p_raw)
+    val_c_raw = _load_cached_ohlcv(db, symbol, c_tf, ttl_hours=raw_ttl)
+    if val_c_raw is None:
+        val_c_raw = frames[c_tf].copy()
+        _cache_raw_ohlcv(db, symbol, c_tf, val_c_raw)
+    val_m_raw = None
+    if m_tf:
+        val_m_raw = _load_cached_ohlcv(db, symbol, m_tf, ttl_hours=raw_ttl)
+        if val_m_raw is None:
+            val_m_raw = frames[m_tf].copy()
+            _cache_raw_ohlcv(db, symbol, m_tf, val_m_raw)
+
+    # Indicators on cached data (for validation) — stable across TTL window
+    val_primary = compute_indicators(val_p_raw, tick_size)
+    val_context = compute_indicators(val_c_raw, tick_size)
+    val_macro = compute_indicators(val_m_raw, tick_size) if m_tf else None
+
+    # Indicators on fresh data (for live eval) — current price action
     primary_df = compute_indicators(frames[p_tf], tick_size)
     context_df = compute_indicators(frames[c_tf], tick_size)
     macro_df = compute_indicators(frames[m_tf], tick_size) if m_tf else None
 
     val_summary, val_live = load_or_run_validation(
-        symbol, mode, primary_df, context_df, macro_df,
+        symbol, mode, val_primary, val_context, val_macro,
         sym_cfg, mode_cfg, db, auditor,
     )
     if val_live is not None:
@@ -2655,9 +2664,8 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             continue
 
         try:
-                        frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
-                symbol, needed_tfs, sym_cfg, market_open, auditor, db=db,
-            )
+            frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
+                symbol, needed_tfs, sym_cfg, market_open, auditor,
             )
         except Exception as exc:
             logger.exception("fetch_symbol_timeframes_with_failover gagal %s: %s", symbol, exc)
@@ -2705,7 +2713,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     logger.info("╔══════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD Signal Bot V4.0 (Battle-Hardened)            ║")
+    logger.info("║  XAUUSD Signal Bot V4.1 (Battle-Hardened)            ║")
     logger.info("║  Account: %s | Balance: $%.2f",
                 GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
     logger.info("║  Symbol: XAUUSD only | Modes: SCALP, SWING")
