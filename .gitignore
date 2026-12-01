@@ -1,0 +1,10 @@
+# Runtime artifacts
+trading_signals.db
+trading_signals.db-journal
+trading_signals.db-wal
+trading_signals.db-shm
+backtest_performance.png
+data/
+__pycache__/
+*.pyc
+.env
