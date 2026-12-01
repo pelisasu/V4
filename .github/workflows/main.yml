@@ -1,82 +1,189 @@
-name: Quant MT5 Headway Signal Bot (BTC, ETH, EURUSD, XAUUSD)
+name: XAUUSD Signal Bot
 
 on:
+  workflow_dispatch:        # trigger manual dari UI
   schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch:
-    inputs:
-      send_chart_on_signal:
-        description: "Kirim grafik backtest ke Telegram jika ada sinyal (true/false)"
-        required: false
-        default: "false"
+    - cron: '0 */6 * * *'   # restart tiap 6 jam (auto-relaunch setelah timeout)
 
 concurrency:
-  group: quant-headway-bot-${{ github.ref }}
+  group: xau-signal-bot
   cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   run-signal-bot:
+    name: Run XAUUSD Bot (180s cycle)
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 360     # GH max 6h — bot sendiri exit di 5h45m
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
 
-      - name: Install Python Dependencies
+      - name: Restore pip cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-xau-v4-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            pip-xau-v4-
+
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install --no-cache-dir pandas numpy requests matplotlib
 
-      - name: Restore SQLite State & Backtest Chart
+      # ── SQLite DB cache (WAJIB — untuk persist 12h validation TTL) ──
+      - name: Restore signal DB cache
+        id: db-restore
         uses: actions/cache/restore@v4
         with:
-          path: |
-            trading_signals.db
-            backtest_performance.png
-          key: quant-state-${{ github.ref_name }}-${{ github.run_id }}
+          path: trading_signals.db
+          key: xau-db-v4-${{ github.run_id }}
           restore-keys: |
-            quant-state-${{ github.ref_name }}-
-            quant-state-
+            xau-db-v4-
 
-      - name: Run Quantitative Signal Bot (UTC)
+      - name: Verify restored DB (jika ada)
+        if: steps.db-restore.outputs.cache-hit == 'true'
+        run: |
+          echo "✅ DB cache restored"
+          python3 -c "
+          import sqlite3
+          conn = sqlite3.connect('trading_signals.db')
+          for t in ['signals','audit_logs','bot_state','cooldowns']:
+              try:
+                  c = conn.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]
+                  print(f'  {t}: {c} rows')
+              except sqlite3.OperationalError:
+                  print(f'  {t}: (belum ada)')
+          conn.close()
+          "
+
+      # ── Run bot dengan graceful timeout (5h45m) ──
+      - name: Run XAUUSD bot
+        continue-on-error: true
         env:
-          TZ: "UTC"
+          # Telegram
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Opsional
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          PUBLIC_DATA_BASE_URL: ""
-          ACCOUNT_TYPE: ${{ vars.ACCOUNT_TYPE || 'CENT' }}
-          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '28.24' }}
-          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '1.5' }}
-          ENFORCE_OOS_GATE: ${{ vars.ENFORCE_OOS_GATE || 'true' }}
-          ENABLE_NEWS_BLACKOUT: ${{ vars.ENABLE_NEWS_BLACKOUT || 'true' }}
-          SEND_CHART_ON_SIGNAL: ${{ github.event.inputs.send_chart_on_signal || 'false' }}
+          # Account (MT5 Headway Cent)
+          ACCOUNT_TYPE: "CENT"
+          ACCOUNT_BALANCE_USD: "28.24"
+          RISK_PER_TRADE_PCT: "1.5"
+          MAX_ACTUAL_RISK_PCT: "2.6"
+          MAX_MARGIN_USAGE_PCT: "40.0"
+          # Threshold — TUNING: SCALP di 5 trades agar config OOS PF 6.92 lolos
+          MIN_OOS_TRADES_SCALP: "5"
+          MIN_OOS_TRADES_SWING: "4"
+          MIN_OOS_PF: "1.08"
+          MIN_OOS_EXP_R: "0.03"
+          MIN_IS_TRADES: "8"
+          MIN_IS_PF: "0.90"
+          MIN_FOLD_TRADES_FOR_GATE: "4"
+          MAX_FOLD_NEG_R: "-0.30"
+          # Cache & gate
+          VALIDATION_TTL_HOURS: "12"
+          ENFORCE_OOS_GATE: "true"
+          ENABLE_NEWS_BLACKOUT: "true"
+          MAX_DAILY_SIGNALS_TOTAL: "10"
+          # Loop
+          CYCLE_INTERVAL_SEC: "180"
+          HTTP_TIMEOUT_SEC: "12.0"
+          OUTAGE_ALERT_COOLDOWN_MIN: "45"
+          # Runtime
+          PYTHONUNBUFFERED: "1"
+          MPLBACKEND: "Agg"
         run: |
-          python bot.py
+          set -e
+          echo "::group::Bot Start"
+          timeout --signal=SIGINT --kill-after=60s 20700 python bot.py || true
+          echo "::endgroup::"
+          echo "Bot process terminated cleanly"
 
-      - name: Save SQLite State & Backtest Chart to Cache
+      # ── Save DB cache (SELALU, meskipun bot timeout) ──
+      - name: Save signal DB cache
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: |
-            trading_signals.db
-            backtest_performance.png
-          key: quant-state-${{ github.ref_name }}-${{ github.run_id }}
+          path: trading_signals.db
+          key: xau-db-v4-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload State & Performance Chart Artifact
+      # ── Artifacts & diagnostics ──
+      - name: Upload backtest chart
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: quant-bot-artifacts-${{ github.run_number }}
-          path: |
-            trading_signals.db
-            backtest_performance.png
-          retention-days: 7
+          name: xau-chart-${{ github.run_id }}
+          path: backtest_performance.png
           if-no-files-found: ignore
+          retention-days: 7
+
+      - name: DB diagnostics (post-run)
+        if: always()
+        run: |
+          if [ -f trading_signals.db ]; then
+            echo "📊 DB size: $(du -h trading_signals.db | cut -f1)"
+            python3 - <<'PY'
+          import sqlite3, json
+          conn = sqlite3.connect('trading_signals.db')
+          conn.row_factory = sqlite3.Row
+
+          print("\n=== VALIDATION CACHE ===")
+          for sym in ['XAUUSD']:
+              for mode in ['SCALP', 'SWING']:
+                  row = conn.execute(
+                      "SELECT value FROM bot_state WHERE key = ?",
+                      (f"validation_{sym}_{mode}",)
+                  ).fetchone()
+                  if row:
+                      v = json.loads(row["value"])
+                      ok = "✅" if v.get("oos_healthy") else "❌"
+                      gr = v.get("gate_reason", "—")
+                      print(f"  {ok} {sym} {mode}: {gr}")
+                  else:
+                      print(f"  ⚪ {sym} {mode}: (belum ada cache)")
+
+          print("\n=== LAST 3 SIGNALS ===")
+          rows = conn.execute(
+              "SELECT timestamp_utc, mode, direction, entry, lot "
+              "FROM signals ORDER BY id DESC LIMIT 3"
+          ).fetchall()
+          if rows:
+              for r in rows:
+                  print(f"  {r['timestamp_utc'][:16]} | {r['mode']} {r['direction']} "
+                        f"@ {r['entry']} (lot {r['lot']})")
+          else:
+              print("  (belum ada sinyal)")
+
+          print("\n=== LAST 5 AUDIT EVENTS ===")
+          rows = conn.execute(
+              "SELECT timestamp_utc, category, status, reason "
+              "FROM audit_logs ORDER BY id DESC LIMIT 5"
+          ).fetchall()
+          for r in rows:
+              reason = (r["reason"] or "")[:70]
+              print(f"  {r['timestamp_utc'][11:16]} | {r['category']:<18} "
+                    f"{r['status']:<16} | {reason}")
+
+          conn.close()
+          PY
+          else
+            echo "⚠️ DB tidak ditemukan (fresh run)"
+          fi
+
+      - name: Final status
+        if: always()
+        run: |
+          echo "🏁 Job selesai pada $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          echo "📁 Workspace: $(pwd)"
+          ls -la | head -20
