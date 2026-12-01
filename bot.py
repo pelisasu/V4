@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Quantitative XAUUSD Signal Bot for MT5 Headway (V4.1 Final)
+Quantitative XAUUSD Signal Bot for MT5 Headway (V4.2 Final)
 Symbol  : XAUUSD only (Metals, 5-day, CME maintenance aware)
 Engine  : Non-Leaking Multi-TF (M15/H1/H4 Scalp & H1/H4 Swing), Log-OLS t-Stat,
           Kaufman ER, Variance Ratio, RVWAP, Fresh BOS/ChoCh, Session Killzone,
           Dual-Fold Walk-Forward + IS/OOS Gate + Fold Adaptive + Divergence Flag
-Data    : Yahoo GC=F + Swissquote spot basis, 3mo/6mo/1y windows, raw OHLCV cache
+Data    : Yahoo GC=F + Swissquote spot basis, 60d/6mo/1y windows, raw OHLCV cache
 Risk    : Discrete MT5 Cent Lot Sizing ($28.24), Hard Risk Cap & Margin Guard
 State   : SQLite WAL (trading_signals.db) | HTML-Escaped Telegram /check
 """
@@ -577,7 +577,7 @@ def _http_get_json(
         try:
             resp = requests.get(
                 url, params=params, timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/4.1)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/4.2)"},
             )
             if resp.status_code == 200:
                 return resp.json()
@@ -659,10 +659,10 @@ def check_news_blackout(
 def _fetch_yahoo_chart_ohlcv(
     yahoo_sym: str, tf: str, timeout: float
 ) -> Optional[pd.DataFrame]:
-    # PATCH B — dataset expansion (M15 3mo, H1 6mo, H4 1y)
+    # PATCH — Yahoo API limits: 5m/15m max 60d, 1h max 730d
     cfg_map = {
         "M5": ("5m", "1mo"),
-        "M15": ("15m", "3mo"),
+        "M15": ("15m", "60d"),
         "H1": ("1h", "6mo"),
         "H4": ("1h", "1y"),
     }
@@ -733,7 +733,7 @@ def _fetch_custom_http_feed(url: str, timeout: float) -> Optional[pd.DataFrame]:
         return None
     try:
         resp = requests.get(
-            url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/4.1"}
+            url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/4.2"}
         )
         if resp.status_code != 200:
             return None
@@ -790,13 +790,13 @@ def sanitize_and_validate_ohlcv(
         df["volume"] = pd.to_numeric(df["tick_volume"], errors="coerce")
     else:
         df["volume"] = np.nan
-    df.replace([np.inf, -np.inf], np.nan, inplace=True)
+    df = df.replace([np.inf, -np.inf], np.nan)
     before_clean = len(df)
-    df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
+    df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
     df = df[(df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0) & (df["close"] > 0)]
-    df.drop_duplicates(subset=["timestamp"], keep="last", inplace=True)
-    df.sort_values("timestamp", inplace=True)
-    df.reset_index(drop=True, inplace=True)
+    df = df.drop_duplicates(subset=["timestamp"], keep="last")
+    df = df.sort_values("timestamp")
+    df = df.reset_index(drop=True)
     dropped_rows = before_clean - len(df)
     if len(df) < MIN_BARS_REQUIRED[tf]:
         return None, f"INSUFFICIENT_BARS ({len(df)} < {MIN_BARS_REQUIRED[tf]})"
@@ -868,7 +868,7 @@ def sanitize_and_validate_ohlcv(
 
 
 # ==============================================================================
-# 5b. RAW OHLCV CACHE (PATCH A — stabilkan validasi)
+# 5b. RAW OHLCV CACHE
 # ==============================================================================
 
 def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
@@ -902,9 +902,9 @@ def _load_cached_ohlcv(
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
         for col in ("open", "high", "low", "close", "volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
-        df.sort_values("timestamp", inplace=True)
-        df.reset_index(drop=True, inplace=True)
+        df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+        df = df.sort_values("timestamp")
+        df = df.reset_index(drop=True)
         return df if not df.empty else None
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
         return None
@@ -1551,7 +1551,7 @@ def evaluate_setup_at_index(
 
 
 # ==============================================================================
-# 8. BACKTEST & OOS GATE (PATCHED)
+# 8. BACKTEST & OOS GATE
 # ==============================================================================
 
 def simulate_backtest(
@@ -1954,7 +1954,7 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
     rows = max(1, math.ceil(n_items / 2))
     fig, axes = plt.subplots(rows, 2, figsize=(13, 3.6 * rows), dpi=130)
     fig.patch.set_facecolor("#0d1117")
-    flat_axes = axes.flatten() if n_items > 1 else [axes]
+    flat_axes = np.atleast_1d(axes).flatten()
 
     for idx, ax in enumerate(flat_axes):
         ax.set_facecolor("#161b22")
@@ -2326,7 +2326,7 @@ def process_telegram_updates(
                 auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "ERROR", str(exc)[:150])
         elif text_lc == "/start":
             welcome = (
-                "🤖 <b>XAUUSD Signal Bot V4.1</b>\n"
+                "🤖 <b>XAUUSD Signal Bot V4.2</b>\n"
                 "Perintah: /check atau /status"
             )
             if chat_id:
@@ -2431,7 +2431,6 @@ def run_symbol_mode(
 
     tick_size = float(sym_cfg["tick_size"])
 
-    # PATCH A: Cached raw OHLCV for validation (reproducible across TTL window)
     raw_ttl = float(GLOBAL_CONFIG["raw_ohlcv_ttl_hours"])
     val_p_raw = _load_cached_ohlcv(db, symbol, p_tf, ttl_hours=raw_ttl)
     if val_p_raw is None:
@@ -2448,12 +2447,10 @@ def run_symbol_mode(
             val_m_raw = frames[m_tf].copy()
             _cache_raw_ohlcv(db, symbol, m_tf, val_m_raw)
 
-    # Indicators on cached data (for validation) — stable across TTL window
     val_primary = compute_indicators(val_p_raw, tick_size)
     val_context = compute_indicators(val_c_raw, tick_size)
     val_macro = compute_indicators(val_m_raw, tick_size) if m_tf else None
 
-    # Indicators on fresh data (for live eval) — current price action
     primary_df = compute_indicators(frames[p_tf], tick_size)
     context_df = compute_indicators(frames[c_tf], tick_size)
     macro_df = compute_indicators(frames[m_tf], tick_size) if m_tf else None
@@ -2713,7 +2710,7 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     logger.info("╔══════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD Signal Bot V4.1 (Battle-Hardened)            ║")
+    logger.info("║  XAUUSD Signal Bot V4.2 (Battle-Hardened)            ║")
     logger.info("║  Account: %s | Balance: $%.2f",
                 GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
     logger.info("║  Symbol: XAUUSD only | Modes: SCALP, SWING")
