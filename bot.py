@@ -891,6 +891,39 @@ def _load_cached_ohlcv(
         return df if not df.empty else None
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
         return None
+def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
+    try:
+        payload = {
+            "ts": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "rows": df[["timestamp", "open", "high", "low", "close", "volume"]]
+                     .assign(timestamp=lambda x: x["timestamp"].astype(str))
+                     .to_dict(orient="records"),
+        }
+        db.set_state(f"raw_ohlcv_{symbol}_{tf}", json.dumps(payload, default=str))
+    except Exception as exc:
+        logger.warning("cache_raw_ohlcv gagal %s/%s: %s", symbol, tf, exc)
+
+
+def _load_cached_ohlcv(
+    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 6.0
+) -> Optional[pd.DataFrame]:
+    raw = db.get_state(f"raw_ohlcv_{symbol}_{tf}")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        cache_ts = datetime.fromisoformat(str(parsed["ts"]).replace("Z", "+00:00"))
+        age_h = (utc_now() - cache_ts).total_seconds() / 3600.0
+        if age_h > ttl_hours:
+            return None
+        df = pd.DataFrame(parsed["rows"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        for col in ("open", "high", "low", "close", "volume"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
+        return df if not df.empty else None
+    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+        return None
               
 def fetch_symbol_timeframes_with_failover(
     symbol: str, needed_tfs: List[str], sym_cfg: Dict[str, Any],
@@ -907,12 +940,11 @@ def fetch_symbol_timeframes_with_failover(
         base_c, quote_c = sym_cfg["swissquote_pair"]
         live_bbo = _fetch_swissquote_bbo(base_c, quote_c, timeout=8.0)
 
-        for tf in needed_tfs:
+    for tf in needed_tfs:
         failure_reasons: List[str] = []
         loaded_df: Optional[pd.DataFrame] = None
         loaded_src = "NONE"
 
-        # Cache-first: gunakan OHLCV cache agar validasi reproducible
         if db is not None:
             cached_df = _load_cached_ohlcv(db, symbol, tf, ttl_hours=6.0)
             if cached_df is not None:
@@ -920,7 +952,6 @@ def fetch_symbol_timeframes_with_failover(
                 sources[tf] = "CACHED_RAW"
                 continue
 
-        # Path 1 — custom HTTP feed
         env_url = os.getenv(f"DATA_URL_{symbol}_{tf}", "").strip()
         if not env_url and GLOBAL_CONFIG["public_data_base_url"]:
             env_url = f"{GLOBAL_CONFIG['public_data_base_url']}/{symbol}_{tf}.csv"
@@ -935,7 +966,6 @@ def fetch_symbol_timeframes_with_failover(
                 else:
                     failure_reasons.append(f"HTTP_CUSTOM:{reason}")
 
-        # Path 2 — Yahoo GC=F with Swissquote spot basis adjustment
         if loaded_df is None:
             raw_df = _fetch_yahoo_chart_ohlcv(sym_cfg["yahoo_symbol"], tf, timeout)
             if raw_df is not None:
@@ -971,7 +1001,6 @@ def fetch_symbol_timeframes_with_failover(
             else:
                 failure_reasons.append("YAHOO_GC:FETCH_FAILED")
 
-        # Path 3 — local CSV fallback
         if loaded_df is None:
             csv_path = Path(GLOBAL_CONFIG["data_dir"]) / f"{symbol}_{tf}.csv"
             if csv_path.exists():
@@ -993,7 +1022,7 @@ def fetch_symbol_timeframes_with_failover(
             auditor.log("DATA_FEED", symbol, "ALL", tf, "DATA_OUTAGE", reason_str)
             continue
 
-                if db is not None:
+        if db is not None:
             _cache_raw_ohlcv(db, symbol, tf, loaded_df)
 
         frames[tf] = loaded_df
