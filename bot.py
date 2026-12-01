@@ -2394,6 +2394,7 @@ def send_discord_message(text: str) -> None:
 
 
 def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
+    """Render notifikasi Telegram/Discord sinyal — presisi desimal sesuai `digits` broker."""
     now_hhmm = utc_now().strftime("%H:%M UTC")
     e_str = format_price(sig["entry"], digits)
     emin_str = format_price(sig["entry_min"], digits)
@@ -2404,458 +2405,676 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
     tp3_str = format_price(sig["tp3"], digits)
 
     risk_dist = abs(float(sig["entry"]) - float(sig["sl"]))
-    one_r_price = (float(sig["entry"]) + risk_dist) if sig["direction"] == "BUY" else (float(sig["entry"]) - risk_dist)
+    one_r_price = (
+        (float(sig["entry"]) + risk_dist) if sig["direction"] == "BUY"
+        else (float(sig["entry"]) - risk_dist)
+    )
     one_r_str = format_price(one_r_price, digits)
 
-    if sig["lot"] <= 0.015:
-        exec_plan = f"Full 0.01 @ TP2 (SL->-0.25R @ {one_r_str}, BE @ TP1)"
-    elif sig["lot"] <= 0.025:
-        exec_plan = "0.01 @ TP1 + 0.01 @ TP2 (SL->BE @ TP1)"
+    acct_type = GLOBAL_CONFIG["account_type"]
+    balance = float(GLOBAL_CONFIG["account_balance_usd"])
+    lot_val = float(sig["lot"])
+    score = int(sig["score"])
+    confidence_icon = "🟢" if score >= 82 else ("🟡" if score >= 74 else "🟠")
+
+    if lot_val <= 0.015:
+        # Single-lot: 100% close @ TP2, trail -0.25R @ +1R, BE @ TP1
+        exec_plan = (
+            "🎯 <b>EKSEKUSI 0.01 LOT (SINGLE-SHOT)</b>\n"
+            f"  • CLOSE 100% di <b>TP2</b> ({tp2_str})\n"
+            f"  • Trail: +1.00R @ {one_r_str} → SL ke -0.25R\n"
+            f"  • Trail: TP1 @ {tp1_str} → SL ke BE ({e_str})\n"
+            f"  • TP3 ({tp3_str}) = target continuation (info)"
+        )
     else:
-        exec_plan = "3-Partial Split + SL->BE @ TP1"
+        w1, w2, w3 = sig["tp_weights"]
+        exec_plan = (
+            f"🎯 <b>EKSEKUSI {lot_val:.2f} LOT (SPLIT-TP)</b>\n"
+            f"  • TP1: {tp1_str} → close {w1*100:.0f}% | SL → BE\n"
+            f"  • TP2: {tp2_str} → close {w2*100:.0f}% | SL → TP1\n"
+            f"  • TP3: {tp3_str} → close {w3*100:.0f}% (runner)"
+        )
 
     return (
-        f"⚡ <b>{_esc(sig['symbol'])} | {_esc(sig['mode'])} | {_esc(sig['direction'])}</b>\n"
-        f"🎯 Entry: <code>{e_str}</code> | 🛑 SL: <code>{sl_str}</code>\n"
-        f"✅ TP1: <code>{tp1_str}</code> | TP2: <code>{tp2_str}</code> | TP3: <code>{tp3_str}</code>\n"
-        f"📐 Lot: <code>{sig['lot']:.2f}</code> ({_esc(GLOBAL_CONFIG['account_type'])} | Risk <code>${sig['risk_usd']:.2f}</code> / <code>{sig['risk_pct']:.2f}%</code>)\n"
-        f"🔄 Plan: <code>{_esc(exec_plan)}</code> | Skor: <code>{sig['score']}/100</code> | Regime: <code>{_esc(sig['regime'])}</code>\n"
-        f"📊 Zona: <code>{emin_str}-{emax_str}</code> | Live R:R1 <code>{sig['live_rr1']:.2f}</code> | OOS PF: <code>{sig['oos_pf']:.2f}</code> (<code>{sig['oos_exp']:+.2f}R</code>) | 🕒 <code>{now_hhmm}</code>"
+        f"🚨 <b>SIGNAL {_esc(sig['symbol'])}</b> | {_esc(sig['mode'])} | "
+        f"<b>{sig['direction']}</b> {confidence_icon}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏰ {now_hhmm}\n"
+        f"💵 Akun: {acct_type} (${balance:.2f})\n"
+        f"📊 Score: {score}/100 | Regime: {_esc(sig['regime'])}\n"
+        f"📈 OOS PF: {float(sig['oos_pf']):.2f} | "
+        f"Z:{float(sig['zscore']):+.2f} | ER:{float(sig['er']):.2f} | "
+        f"t:{float(sig['tstat']):+.2f}\n"
+        f"\n"
+        f"💹 <b>ENTRY ZONE</b>: {emin_str} — {emax_str}\n"
+        f"🎯 <b>ENTRY FILL</b>: {e_str}\n"
+        f"🛡️ <b>SL</b>: {sl_str} (Risk: ${float(sig['risk_usd']):.2f} / "
+        f"{float(sig['risk_pct']):.2f}%)\n"
+        f"🎯 <b>TP1</b>: {tp1_str}\n"
+        f"🎯 <b>TP2</b>: {tp2_str}\n"
+        f"🎯 <b>TP3</b>: {tp3_str}\n"
+        f"\n"
+        f"{exec_plan}\n"
+        f"\n"
+        f"📦 Lot: <b>{lot_val:.2f}</b> | Margin est: ${float(sig['margin_usd']):.2f}\n"
+        f"📉 Spread: {format_price(float(sig['spread_price']), digits)} | "
+        f"Slip: {format_price(float(sig['slippage_price']), digits)}\n"
+        f"🏷 <i>{_esc(sig.get('wick_tag', '—'))}</i>"
     )
 
 
-def process_telegram_check_command(
-    db: SignalDatabase,
-    snapshots: Dict[str, Dict[str, Any]],
-) -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    auth_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not auth_chat_id:
-        return
+# ==============================================================================
+# 10. HELPER /check & RINGKASAN AUDIT
+# ==============================================================================
 
-    last_uid_str = db.get_state("last_telegram_update_id", "0")
-    last_uid = int(last_uid_str) if last_uid_str and last_uid_str.isdigit() else 0
-
-    data = _telegram_request(
-        "getUpdates",
-        {"offset": last_uid + 1, "limit": 25, "timeout": 1, "allowed_updates": ["message"]},
-        timeout=8.0,
-    )
-    if not data:
-        return
-
-    updates = data.get("result", [])
-    if not updates:
-        return
-
-    max_uid = last_uid
-    check_requested = False
-
-    for upd in updates:
-        uid = int(upd.get("update_id", 0))
-        if uid > max_uid:
-            max_uid = uid
-        msg = upd.get("message") or {}
-        chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
-        text = str(msg.get("text", "")).strip()
-        if chat_id != auth_chat_id:
-            continue
-        cmd = text.split()[0].lower() if text else ""
-        if cmd.startswith("/check") or cmd.startswith("/status"):
-            check_requested = True
-
-    if max_uid > last_uid:
-        db.set_state("last_telegram_update_id", str(max_uid))
-
-    if check_requested:
-        lines = [f"📡 <b>QUANT STATUS MT5 HEADWAY</b> | 🕒 <code>{utc_now().strftime('%H:%M UTC')}</code>"]
-        for symbol in SYMBOLS_CONFIG:
-            snap = snapshots.get(symbol, {})
-            if snap.get("outage"):
-                lines.append(f"• <b>{_esc(symbol)}</b>: <code>DATA_OUTAGE</code> ({_esc(snap.get('reason', 'N/A'))})")
-                continue
-            digits = int(SYMBOLS_CONFIG[symbol]["digits"])
-            price_str = format_price(float(snap.get("price", 0.0)), digits)
-            src_tag = _esc(snap.get("primary_source", "UNKNOWN"))
-            mkt_status = _esc(snap.get("market_status", "OPEN"))
-            scalp = snap.get("SCALP", {})
-            swing = snap.get("SWING", {})
-            last_sig = db.get_last_signal(symbol)
-            last_txt = (
-                f"{last_sig['mode']} {last_sig['direction']} @ {format_price(float(last_sig['entry']), digits)}"
-                if last_sig
-                else "Belum ada"
-            )
-            lines.append(
-                f"• <b>{_esc(symbol)}</b> (<code>{price_str}</code> | {src_tag} | {mkt_status})\n"
-                f"  SCALP: <code>{_esc(scalp.get('decision', 'NO_SIGNAL'))}</code> ({scalp.get('score', 0)}/100) — {_esc(scalp.get('reason', '-'))}\n"
-                f"  SWING: <code>{_esc(swing.get('decision', 'NO_SIGNAL'))}</code> ({swing.get('score', 0)}/100) — {_esc(swing.get('reason', '-'))}\n"
-                f"  Last: <code>{_esc(last_txt)}</code>"
-            )
-        send_telegram_message("\n".join(lines), chat_id=auth_chat_id)
+def _fetch_recent_audit(db: SignalDatabase, limit: int = 12) -> List[sqlite3.Row]:
+    return db.conn.execute(
+        """
+        SELECT timestamp_utc, category, symbol, mode, timeframe, status, reason
+        FROM audit_logs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
 
 
-def notify_data_outage(db: SignalDatabase, details: str) -> None:
-    last_alert = db.get_state("last_outage_alert_utc")
+def _fetch_audit_stats_today(db: SignalDatabase) -> Dict[str, int]:
+    today = utc_now().strftime("%Y-%m-%d")
+    rows = db.conn.execute(
+        """
+        SELECT status, COUNT(*) AS cnt
+        FROM audit_logs
+        WHERE timestamp_utc LIKE ?
+        GROUP BY status
+        """,
+        (f"{today}%",),
+    ).fetchall()
+    return {str(r["status"]): int(r["cnt"]) for r in rows}
+
+
+def format_check_report(db: SignalDatabase) -> str:
     now = utc_now()
-    cooldown = int(GLOBAL_CONFIG["outage_alert_cooldown_min"])
-    if last_alert:
+    lines: List[str] = []
+    lines.append(f"📊 <b>BOT STATUS</b> | {now.strftime('%Y-%m-%d %H:%M UTC')}")
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    # Akun & Risk
+    lines.append(
+        f"💵 Balance: <b>${GLOBAL_CONFIG['account_balance_usd']:.2f}</b> "
+        f"({GLOBAL_CONFIG['account_type']})"
+    )
+    lines.append(
+        f"📊 Risk/trade: {GLOBAL_CONFIG['risk_per_trade_pct']:.2f}% | "
+        f"Hard-cap: {GLOBAL_CONFIG['max_actual_risk_pct']:.2f}%"
+    )
+    signals_today = db.count_signals_today_utc()
+    lines.append(
+        f"📈 Sinyal hari ini: <b>{signals_today}/{GLOBAL_CONFIG['max_daily_signals_total']}</b>"
+    )
+    lines.append("")
+
+    # Validasi OOS per symbol/mode
+    lines.append("<b>🔬 Validasi OOS (cached)</b>")
+    any_val = False
+    for sym in SYMBOLS_CONFIG:
+        for mode in MODE_CONFIG:
+            val_json = db.get_state(f"validation_{sym}_{mode}")
+            if not val_json:
+                continue
+            try:
+                v = json.loads(val_json)
+                gate = "✅" if v.get("oos_healthy") else "❌"
+                oos = v.get("oos", {})
+                lines.append(
+                    f"  {gate} {_esc(sym)} {mode} — "
+                    f"PF:{oos.get('profit_factor', 0):.2f} "
+                    f"({oos.get('trades', 0)}t) "
+                    f"E:{oos.get('expectancy_r', 0):+.2f}R"
+                )
+                any_val = True
+            except (json.JSONDecodeError, KeyError, TypeError):
+                continue
+    if not any_val:
+        lines.append("  <i>Belum ada validasi tersimpan.</i>")
+    lines.append("")
+
+    # Sinyal terakhir per symbol
+    lines.append("<b>📍 Sinyal Terakhir</b>")
+    for sym, cfg in SYMBOLS_CONFIG.items():
+        last = db.get_last_signal(sym)
+        if last:
+            try:
+                ts_short = str(last["created_at"])[:16].replace("T", " ")
+                px = format_price(float(last["entry"]), int(cfg["digits"]))
+                lines.append(
+                    f"  • {_esc(sym)}: <b>{last['direction']}</b> @ {px} "
+                    f"({_esc(last['mode'])}) · {ts_short}"
+                )
+            except (ValueError, TypeError):
+                lines.append(f"  • {_esc(sym)}: [data korup]")
+        else:
+            lines.append(f"  • {_esc(sym)}: <i>belum ada</i>")
+    lines.append("")
+
+    # Statistik audit hari ini
+    stats = _fetch_audit_stats_today(db)
+    if stats:
+        lines.append("<b>📝 Audit hari ini</b>")
+        for status, cnt in sorted(stats.items(), key=lambda x: -x[1])[:6]:
+            lines.append(f"  • {_esc(status)}: {cnt}")
+        lines.append("")
+
+    # Audit terbaru
+    recent = _fetch_recent_audit(db, limit=6)
+    if recent:
+        lines.append("<b>🔍 6 Event Terakhir</b>")
+        for r in recent:
+            ts = str(r["timestamp_utc"])[11:16]
+            cat = _esc(str(r["category"]))
+            sym = _esc(str(r["symbol"]))
+            st = _esc(str(r["status"]))
+            rs = _esc(str(r["reason"])[:60])
+            lines.append(f"  <code>{ts}</code> {cat}/{sym} → {st}")
+            if rs:
+                lines.append(f"     <i>{rs}</i>")
+
+    return "\n".join(lines)
+
+
+def process_telegram_updates(db: SignalDatabase, auditor: ForensicAuditor) -> None:
+    """Polling non-blocking — tangani /check & /status."""
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        return
+
+    last_id_raw = db.get_state("telegram_last_update_id")
+    payload: Dict[str, Any] = {"timeout": 0, "allowed_updates": ["message"]}
+    if last_id_raw:
         try:
-            prev_dt = datetime.fromisoformat(last_alert.replace("Z", "+00:00"))
-            if (now - prev_dt).total_seconds() < cooldown * 60:
+            payload["offset"] = int(last_id_raw) + 1
+        except ValueError:
+            pass
+
+    data = _telegram_request("getUpdates", payload, timeout=8.0)
+    if not data or not data.get("ok"):
+        return
+
+    for upd in data.get("result", []) or []:
+        try:
+            update_id = int(upd.get("update_id", 0))
+        except (TypeError, ValueError):
+            continue
+
+        msg = upd.get("message") or {}
+        text_raw = str(msg.get("text") or "").strip()
+        text_lc = text_raw.lower()
+        chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+
+        if text_lc in ("/check", "/status"):
+            try:
+                report = format_check_report(db)
+                if chat_id:
+                    send_telegram_message(report, chat_id=chat_id)
+                auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "OK", f"{text_lc} dari chat {chat_id}")
+            except Exception as exc:
+                logger.exception("format_check_report gagal: %s", exc)
+                auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "ERROR", str(exc)[:150])
+        elif text_lc == "/start":
+            welcome = (
+                "🤖 <b>Quant Signal Bot V3.2</b>\n"
+                "Perintah: /check atau /status"
+            )
+            if chat_id:
+                send_telegram_message(welcome, chat_id=chat_id)
+
+        if update_id > 0:
+            db.set_state("telegram_last_update_id", str(update_id))
+
+
+# ==============================================================================
+# 11. VALIDASI CACHED (HINDARI BACKTEST BERULANG)
+# ==============================================================================
+
+def load_or_run_validation(
+    symbol: str,
+    mode: str,
+    primary_df: pd.DataFrame,
+    context_df: pd.DataFrame,
+    macro_df: Optional[pd.DataFrame],
+    sym_cfg: Dict[str, Any],
+    mode_cfg: Dict[str, Any],
+    db: SignalDatabase,
+    auditor: ForensicAuditor,
+    ttl_hours: int = 6,
+    force: bool = False,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """
+    Return: (summary_dict, live_full_dict_or_None).
+    `live_full_dict` hanya dikembalikan saat validasi FRESH (untuk render chart).
+    """
+    cache_key = f"validation_{symbol}_{mode}"
+    cache_ts_key = f"{cache_key}_ts"
+
+    if not force:
+        cached_ts = db.get_state(cache_ts_key)
+        cached_json = db.get_state(cache_key)
+        if cached_ts and cached_json:
+            try:
+                prev_dt = datetime.fromisoformat(cached_ts.replace("Z", "+00:00"))
+                age_h = (utc_now() - prev_dt).total_seconds() / 3600.0
+                if age_h < ttl_hours:
+                    parsed = json.loads(cached_json)
+                    return parsed, None
+            except (ValueError, json.JSONDecodeError):
+                pass
+
+    # Fresh run
+    try:
+        live = optimize_and_validate(
+            symbol, mode, primary_df, context_df, macro_df, sym_cfg, mode_cfg, auditor
+        )
+    except Exception as exc:
+        logger.exception("optimize_and_validate gagal %s/%s: %s", symbol, mode, exc)
+        auditor.log(
+            "VALIDATION", symbol, mode, mode_cfg["primary_tf"], "ERROR",
+            f"Optimize exception: {str(exc)[:180]}",
+        )
+        default_summary = {
+            "symbol": symbol, "mode": mode,
+            "best_params": {
+                "sl_mult": float(mode_cfg["sl_atr_mult"]),
+                "tp1_rr": float(mode_cfg["tp_rr"][0]),
+                "min_score": int(mode_cfg["min_score"]),
+            },
+            "is": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
+            "oos": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
+            "oos_healthy": False,
+        }
+        return default_summary, None
+
+    summary = {
+        "symbol": live["symbol"],
+        "mode": live["mode"],
+        "best_params": live["best_params"],
+        "is": {k: v for k, v in live["is"].items() if k != "equity_curve"},
+        "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
+        "oos_healthy": bool(live["oos_healthy"]),
+    }
+    try:
+        db.set_state(cache_key, json.dumps(summary, default=str))
+        db.set_state(cache_ts_key, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+    except (sqlite3.Error, TypeError) as exc:
+        logger.warning("Gagal cache validation %s/%s: %s", symbol, mode, exc)
+
+    return summary, live
+
+
+# ==============================================================================
+# 12. PIPELINE PER-SYMBOL/MODE (LIVE)
+# ==============================================================================
+
+_PEER_SYMBOLS = {"BTCUSD": "ETHUSD", "ETHUSD": "BTCUSD"}
+
+
+def _market_open_gate(symbol: str, sym_cfg: Dict[str, Any]) -> Tuple[bool, str]:
+    is_open, reason = is_market_open(sym_cfg["market_type"])
+    if not is_open:
+        return False, reason
+    return True, "OK"
+
+
+def run_symbol_mode(
+    symbol: str,
+    mode: str,
+    sym_cfg: Dict[str, Any],
+    mode_cfg: Dict[str, Any],
+    frames: Dict[str, pd.DataFrame],
+    db: SignalDatabase,
+    auditor: ForensicAuditor,
+    events: List[Dict[str, Any]],
+    fresh_validations: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    p_tf = mode_cfg["primary_tf"]
+    c_tf = mode_cfg["context_tf"]
+    m_tf = mode_cfg["macro_tf"]
+
+    required = [p_tf, c_tf] + ([m_tf] if m_tf else [])
+    for tf in required:
+        if tf not in frames:
+            auditor.log(
+                "CYCLE", symbol, mode, tf, "SKIP",
+                f"TF_MISSING ({tf} tidak tersedia dari failover feed)",
+            )
+            return None
+
+    tick_size = float(sym_cfg["tick_size"])
+    primary_df = compute_indicators(frames[p_tf], tick_size)
+    context_df = compute_indicators(frames[c_tf], tick_size)
+    macro_df = compute_indicators(frames[m_tf], tick_size) if m_tf else None
+
+    # Validasi cached
+    val_summary, val_live = load_or_run_validation(
+        symbol, mode, primary_df, context_df, macro_df, sym_cfg, mode_cfg, db, auditor,
+    )
+    if val_live is not None:
+        fresh_validations.append(val_live)
+
+    if not val_summary.get("oos_healthy", False):
+        if GLOBAL_CONFIG["enforce_oos_gate"]:
+            auditor.log(
+                "SIGNAL_GATE", symbol, mode, p_tf, "BLOCK_OOS",
+                f"OOS unhealthy — PF={val_summary['oos'].get('profit_factor', 0):.2f}, "
+                f"trades={val_summary['oos'].get('trades', 0)}, "
+                f"E={val_summary['oos'].get('expectancy_r', 0):+.3f}R",
+            )
+            return None
+        else:
+            auditor.log(
+                "SIGNAL_GATE", symbol, mode, p_tf, "WARN_OOS_BYPASS",
+                "OOS unhealthy tapi ENFORCE_OOS_GATE=false",
+            )
+
+    # Bar tertutup terakhir
+    try:
+        idx = get_closed_bar_index(primary_df, p_tf)
+    except Exception as exc:
+        auditor.log("CYCLE", symbol, mode, p_tf, "ERROR", f"closed_bar_idx: {exc}")
+        return None
+    if idx < 60:
+        return None
+
+    bar_ts = primary_df["timestamp"].iloc[idx]
+    try:
+        bar_ts_py = bar_ts.to_pydatetime()
+    except (AttributeError, ValueError):
+        return None
+
+    # Killzone filter
+    if not is_scalp_session_liquid(sym_cfg["market_type"], mode, bar_ts_py):
+        auditor.log(
+            "SESSION", symbol, mode, p_tf, "SKIP",
+            f"KILLZONE_FILTER (bar_ts={bar_ts_py.strftime('%H:%M UTC')})",
+        )
+        return None
+
+    # Bias MTF non-leaking
+    try:
+        ctx_ts_ns = context_df["timestamp"].astype("int64").to_numpy()
+        ctx_pos = get_closed_context_pos(ctx_ts_ns, bar_ts, p_tf, c_tf)
+        if ctx_pos < 30:
+            return None
+        ctx_bias = classify_row_bias(context_df.iloc[ctx_pos])
+
+        mac_bias: Optional[str] = None
+        if macro_df is not None and m_tf is not None:
+            mac_ts_ns = macro_df["timestamp"].astype("int64").to_numpy()
+            mac_pos = get_closed_context_pos(mac_ts_ns, bar_ts, p_tf, m_tf)
+            if mac_pos >= 30:
+                mac_bias = classify_row_bias(macro_df.iloc[mac_pos])
+    except (IndexError, KeyError, ValueError) as exc:
+        auditor.log("CYCLE", symbol, mode, p_tf, "ERROR", f"bias_calc: {exc}")
+        return None
+
+    # Evaluasi
+    best_params = val_summary.get("best_params", {})
+    sig = evaluate_setup_at_index(
+        primary_df, idx, ctx_bias, mac_bias, sym_cfg, mode_cfg,
+        sl_mult_override=best_params.get("sl_mult"),
+        tp1_rr_override=best_params.get("tp1_rr"),
+        min_score_override=best_params.get("min_score"),
+    )
+
+    if sig["decision"] not in ("BUY", "SELL"):
+        auditor.log(
+            "SIGNAL_EVAL", symbol, mode, p_tf, "NO_SIGNAL",
+            str(sig.get("reason", "—")),
+            {"score": sig.get("score", 0), "regime": sig.get("regime", "—")},
+        )
+        return None
+
+    direction = sig["direction"]
+
+    # --- Pre-emission gates (urut dari termurah ke termahal) ---
+    # 1. News blackout
+    is_blackout, blackout_reason = check_news_blackout(sym_cfg["currencies"], events)
+    if is_blackout:
+        auditor.log("NEWS", symbol, mode, p_tf, "BLOCK", blackout_reason)
+        return None
+
+    # 2. Daily total limit
+    if db.count_signals_today_utc() >= GLOBAL_CONFIG["max_daily_signals_total"]:
+        auditor.log(
+            "DAILY_LIMIT", symbol, mode, p_tf, "BLOCK",
+            f"MAX_DAILY_REACHED ({GLOBAL_CONFIG['max_daily_signals_total']})",
+        )
+        return None
+
+    # 3. Cooldown & anti flip-flop
+    ok, cd_reason = db.check_cooldown_and_flipflop(
+        symbol, mode, direction,
+        int(mode_cfg["cooldown_minutes"]),
+        int(mode_cfg["anti_flip_flop_minutes"]),
+    )
+    if not ok:
+        auditor.log("COOLDOWN", symbol, mode, p_tf, "BLOCK", cd_reason)
+        return None
+
+    # 4. Correlation guard (BTC ↔ ETH)
+    peer = _PEER_SYMBOLS.get(symbol)
+    if peer and db.has_recent_correlated_signal(peer, direction, window_min=90):
+        auditor.log(
+            "CORRELATION", symbol, mode, p_tf, "BLOCK",
+            f"PEER_{peer}_SAME_DIRECTION_{direction} (<=90m)",
+        )
+        return None
+
+    # --- Enrich & record ---
+    sig["symbol"] = symbol
+    sig["mode"] = mode
+    sig["direction"] = direction
+    sig["timestamp_utc"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    sig["oos_pf"] = float(val_summary.get("oos", {}).get("profit_factor", 0.0))
+
+    try:
+        db.record_signal(sig)
+    except sqlite3.Error as exc:
+        logger.exception("record_signal gagal: %s", exc)
+        auditor.log("DB_WRITE", symbol, mode, p_tf, "ERROR", str(exc)[:150])
+        return None
+
+    auditor.log(
+        "SIGNAL_EMITTED", symbol, mode, p_tf, "SENT",
+        f"{direction} score={sig['score']} @ {sig['entry']}",
+        {
+            "entry": sig["entry"], "sl": sig["sl"], "tp1": sig["tp1"],
+            "lot": sig["lot"], "risk_pct": sig["risk_pct"],
+            "score": sig["score"], "regime": sig["regime"],
+            "ctx_bias": ctx_bias, "mac_bias": mac_bias,
+        },
+    )
+
+    # --- Kirim notifikasi ---
+    try:
+        text = format_signal_notification(sig, int(sym_cfg["digits"]))
+        send_telegram_message(text)
+        send_discord_message(text)
+    except Exception as exc:
+        logger.exception("Notifikasi gagal %s/%s: %s", symbol, mode, exc)
+        auditor.log("NOTIFY", symbol, mode, p_tf, "ERROR", str(exc)[:150])
+
+    return sig
+
+
+# ==============================================================================
+# 13. ORKESTRASI CYCLE & MAIN LOOP
+# ==============================================================================
+
+def _send_outage_alert_once(symbol: str, tf_errors: Dict[str, str], db: SignalDatabase) -> None:
+    if not tf_errors:
+        return
+    now = utc_now()
+    cooldown_min = int(GLOBAL_CONFIG["outage_alert_cooldown_min"])
+    key = f"outage_alert_{symbol}_ts"
+
+    last_raw = db.get_state(key)
+    if last_raw:
+        try:
+            last_dt = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+            if (now - last_dt).total_seconds() < cooldown_min * 60:
                 return
         except ValueError:
             pass
 
-    msg = (
-        f"⚠️ <b>DATA_OUTAGE | NO_SIGNAL</b>\n"
-        f"Feed data publik gagal, kosong, atau stale.\n"
-        f"Detail: <code>{_esc(details[:240])}</code>\n"
-        f"🕒 <code>{now.strftime('%H:%M UTC')}</code> | Keluar aman (exit 0)."
-    )
-    if send_telegram_message(msg):
-        db.set_state("last_outage_alert_utc", now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    summary = "; ".join(f"{tf}→{err[:70]}" for tf, err in list(tf_errors.items())[:4])
+    msg = f"⚠️ <b>DATA OUTAGE</b> {_esc(symbol)}\n<code>{_esc(summary)}</code>"
+    try:
+        send_telegram_message(msg)
+        send_discord_message(msg)
+        db.set_state(key, now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    except Exception:
+        logger.exception("Kirim outage alert gagal")
 
 
-# ==============================================================================
-# 10. ORKESTRASI UTAMA SERVERLESS
-# ==============================================================================
+def _needed_timeframes_for_symbol() -> List[str]:
+    needed = set()
+    for mcfg in MODE_CONFIG.values():
+        needed.add(mcfg["primary_tf"])
+        needed.add(mcfg["context_tf"])
+        if mcfg["macro_tf"]:
+            needed.add(mcfg["macro_tf"])
+    return sorted(needed)
 
-def run_pipeline() -> int:
-    auditor = ForensicAuditor()
+
+def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
+    cycle_start = time.time()
+    logger.info("=== CYCLE START ===")
+
+    # 1. Kalender makro (cached 4h)
+    events = fetch_high_impact_events(db, auditor)
+
+    # 2. Polling Telegram /check
+    try:
+        process_telegram_updates(db, auditor)
+    except Exception as exc:
+        logger.exception("Telegram polling error: %s", exc)
+
+    # 3. Iterasi symbol
+    fresh_validations: List[Dict[str, Any]] = []
+    needed_tfs = _needed_timeframes_for_symbol()
+
+    for symbol, sym_cfg in SYMBOLS_CONFIG.items():
+        # Market-open gate
+        market_open, mo_reason = _market_open_gate(symbol, sym_cfg)
+        if not market_open:
+            auditor.log(
+                "MARKET", symbol, "ALL", "ALL", "CLOSED", mo_reason,
+            )
+            continue
+
+        try:
+            frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
+                symbol, needed_tfs, sym_cfg, market_open, auditor,
+            )
+        except Exception as exc:
+            logger.exception("fetch_symbol_timeframes_with_failover gagal %s: %s", symbol, exc)
+            auditor.log("DATA_FEED", symbol, "ALL", "ALL", "ERROR", str(exc)[:150])
+            continue
+
+        if not frames:
+            _send_outage_alert_once(symbol, tf_errors, db)
+            continue
+
+        auditor.log(
+            "DATA_FEED", symbol, "ALL", "ALL", "OK",
+            f"sources={sources}",
+            {"frames": {tf: len(df) for tf, df in frames.items()}},
+        )
+
+        # Iterasi mode
+        for mode, mode_cfg in MODE_CONFIG.items():
+            try:
+                run_symbol_mode(
+                    symbol, mode, sym_cfg, mode_cfg,
+                    frames, db, auditor, events, fresh_validations,
+                )
+            except Exception as exc:
+                logger.exception("run_symbol_mode gagal %s/%s: %s", symbol, mode, exc)
+                auditor.log(
+                    "CYCLE", symbol, mode, mode_cfg["primary_tf"], "ERROR",
+                    str(exc)[:150],
+                )
+
+    # 4. Render chart hanya untuk validasi fresh
+    if fresh_validations:
+        try:
+            render_backtest_chart(fresh_validations, GLOBAL_CONFIG["chart_path"])
+            logger.info("Chart dirender: %s (%d subplot)", GLOBAL_CONFIG["chart_path"], len(fresh_validations))
+        except Exception as exc:
+            logger.warning("Chart render gagal: %s", exc)
+
+    # 5. Flush audit ke SQLite
+    try:
+        if auditor.entries:
+            db.save_audit_entries(auditor.entries)
+            auditor.entries.clear()
+    except sqlite3.Error as exc:
+        logger.warning("save_audit_entries gagal: %s", exc)
+
+    elapsed = time.time() - cycle_start
+    logger.info("=== CYCLE END (%.1fs) ===", elapsed)
+
+
+def main() -> None:
+    logger.info("╔══════════════════════════════════════════════════════╗")
+    logger.info("║  Quant Multi-Asset Signal Bot V3.2 (Battle-Hardened) ║")
+    logger.info("║  Account: %s | Balance: $%.2f", GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
+    logger.info("║  Symbols: %s", ", ".join(SYMBOLS_CONFIG.keys()))
+    logger.info("║  Modes  : %s", ", ".join(MODE_CONFIG.keys()))
+    logger.info("╚══════════════════════════════════════════════════════╝")
+
     db = SignalDatabase(GLOBAL_CONFIG["db_path"])
-    snapshots: Dict[str, Dict[str, Any]] = {}
-    bt_results: List[Dict[str, Any]] = []
-    outage_reasons: List[str] = []
-    signals_sent_this_run = 0
+    auditor = ForensicAuditor()
+
+    cycle_sec = int(os.getenv("CYCLE_INTERVAL_SEC", "180"))
+    cycle_sec = max(60, cycle_sec)
+    logger.info("Cycle interval: %ds", cycle_sec)
 
     try:
-        daily_count = db.count_signals_today_utc()
-        macro_events = fetch_high_impact_events(db, auditor)
+        while True:
+            try:
+                run_cycle(db, auditor)
+            except Exception as exc:
+                logger.exception("Unhandled cycle error: %s", exc)
+                try:
+                    auditor.log("CYCLE", "ALL", "ALL", "ALL", "FATAL", str(exc)[:200])
+                    db.save_audit_entries(auditor.entries)
+                    auditor.entries.clear()
+                except Exception:
+                    logger.exception("Gagal flush audit setelah fatal")
 
-        needed_tfs = sorted(
-            {
-                tf
-                for m_cfg in MODE_CONFIG.values()
-                for tf in (m_cfg["primary_tf"], m_cfg["context_tf"], m_cfg["macro_tf"])
-                if tf is not None
-            }
-        )
+            time.sleep(cycle_sec)
 
-        asset_cache: Dict[str, Dict[str, Any]] = {}
-        btc_high_vol_stress = False
-
-        for symbol, sym_cfg in SYMBOLS_CONFIG.items():
-            market_open, mkt_reason = is_market_open(sym_cfg["market_type"])
-            raw_frames, tf_sources, live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
-                symbol, needed_tfs, sym_cfg, market_open, auditor
-            )
-            for err_tf, err_msg in tf_errors.items():
-                outage_reasons.append(f"{symbol}_{err_tf}: {err_msg}")
-
-            if not raw_frames:
-                snapshots[symbol] = {"outage": True, "reason": "; ".join(tf_errors.values()) or "OUTAGE"}
-                continue
-
-            tick_size = float(sym_cfg["tick_size"])
-            tf_frames = {tf: compute_indicators(df_tf, tick_size) for tf, df_tf in raw_frames.items()}
-
-            scalp_tf = MODE_CONFIG["SCALP"]["primary_tf"]
-            ref_tf = scalp_tf if scalp_tf in tf_frames else next(iter(tf_frames))
-            ref_df = tf_frames[ref_tf]
-            latest_candle_price = float(ref_df["close"].iloc[-1])
-
-            if symbol == "BTCUSD" and scalp_tf in tf_frames:
-                btc_closed = tf_frames[scalp_tf].iloc[get_closed_bar_index(tf_frames[scalp_tf], scalp_tf)]
-                btc_high_vol_stress = classify_regime(btc_closed) == "HIGH_VOL_SPIKE"
-
-            live_spread: Optional[float] = None
-            if live_bbo is not None and market_open:
-                latest_live_price = (live_bbo[0] + live_bbo[1]) * 0.5
-                live_spread = max(tick_size, live_bbo[1] - live_bbo[0])
-            else:
-                latest_live_price = latest_candle_price
-
-            asset_cache[symbol] = {
-                "sym_cfg": sym_cfg,
-                "market_open": market_open,
-                "mkt_reason": mkt_reason,
-                "tf_frames": tf_frames,
-                "tf_sources": tf_sources,
-                "tf_errors": tf_errors,
-                "ref_tf": ref_tf,
-                "latest_live_price": latest_live_price,
-                "live_spread": live_spread,
-            }
-
-        for symbol, cache in asset_cache.items():
-            sym_cfg = cache["sym_cfg"]
-            market_open = cache["market_open"]
-            mkt_reason = cache["mkt_reason"]
-            tf_frames = cache["tf_frames"]
-            tf_sources = cache["tf_sources"]
-            tf_errors = cache["tf_errors"]
-            ref_tf = cache["ref_tf"]
-            latest_live_price = cache["latest_live_price"]
-            live_spread = cache["live_spread"]
-            is_crypto = sym_cfg["market_type"] == "CRYPTO_24_7"
-
-            news_blocked, news_reason = check_news_blackout(sym_cfg["currencies"], macro_events)
-            mkt_status_str = news_reason if news_blocked else ("OPEN" if market_open else mkt_reason)
-
-            snapshots[symbol] = {
-                "outage": False,
-                "price": latest_live_price,
-                "primary_source": tf_sources.get(ref_tf, "UNKNOWN"),
-                "market_status": mkt_status_str,
-                "sources": tf_sources,
-            }
-
-            for mode_name, mode_cfg in MODE_CONFIG.items():
-                p_tf = mode_cfg["primary_tf"]
-                c_tf = mode_cfg["context_tf"]
-                m_tf = mode_cfg["macro_tf"]
-
-                required_tfs = [tf for tf in (p_tf, c_tf, m_tf) if tf is not None]
-                missing_tfs = [tf for tf in required_tfs if tf not in tf_frames]
-                if missing_tfs:
-                    miss_detail = ", ".join(f"{tf}:{tf_errors.get(tf, 'MISSING')}" for tf in missing_tfs)
-                    eval_res = {
-                        "decision": "NO_SIGNAL",
-                        "reason": f"DATA_OUTAGE ({miss_detail[:140]})",
-                        "regime": "OUTAGE",
-                        "score": 0,
-                        "zscore": 0.0,
-                    }
-                    snapshots[symbol][mode_name] = eval_res
-                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
-                    continue
-
-                p_df = tf_frames[p_tf]
-                c_df = tf_frames[c_tf]
-                m_df = tf_frames[m_tf] if m_tf is not None else None
-
-                bt = optimize_and_validate(symbol, mode_name, p_df, c_df, m_df, sym_cfg, mode_cfg, auditor)
-                bt_results.append(bt)
-
-                if not market_open:
-                    eval_res = {"decision": "NO_SIGNAL", "reason": f"MARKET_CLOSED ({mkt_reason})", "regime": "CLOSED", "score": 0, "zscore": 0.0}
-                    snapshots[symbol][mode_name] = eval_res
-                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
-                    continue
-
-                if news_blocked and not is_crypto:
-                    eval_res = {"decision": "NO_SIGNAL", "reason": news_reason, "regime": "NEWS_BLACKOUT", "score": 0, "zscore": 0.0}
-                    snapshots[symbol][mode_name] = eval_res
-                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
-                    continue
-
-                if not is_scalp_session_liquid(sym_cfg["market_type"], mode_name, utc_now()):
-                    eval_res = {"decision": "NO_SIGNAL", "reason": "OUTSIDE_LIQUID_KILLZONE (06:30-17:30 UTC)", "regime": "ILLIQUID_SESSION", "score": 0, "zscore": 0.0}
-                    snapshots[symbol][mode_name] = eval_res
-                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
-                    continue
-
-                closed_idx = get_closed_bar_index(p_df, p_tf)
-                closed_ts = p_df["timestamp"].iloc[closed_idx]
-
-                src_p = tf_sources.get(p_tf, "")
-                extra_delay = 720.0 if src_p == "YAHOO_GC_SPOT_ADJ" else 0.0
-                max_scalp_age = TIMEFRAME_SECONDS[p_tf] * 2.0 + 120.0 + extra_delay
-                if mode_name == "SCALP" and (utc_now() - closed_ts.to_pydatetime()).total_seconds() > max_scalp_age:
-                    eval_res = {"decision": "NO_SIGNAL", "reason": "PRIMARY_BAR_DELAYED_FOR_SCALP", "regime": "DELAYED", "score": 0, "zscore": 0.0}
-                    snapshots[symbol][mode_name] = eval_res
-                    auditor.log("SIGNAL_EVALUATION", symbol, mode_name, p_tf, "NO_SIGNAL", eval_res["reason"])
-                    continue
-
-                ctx_bias = get_tf_bias_non_leaking(c_df, closed_ts, p_tf, c_tf)
-                mac_bias = get_tf_bias_non_leaking(m_df, closed_ts, p_tf, m_tf) if (m_df is not None and m_tf is not None) else None
-
-                best_p = bt["best_params"]
-                eff_min_score = best_p["min_score"] + (6 if (symbol == "ETHUSD" and btc_high_vol_stress) else 0)
-
-                eval_res = evaluate_setup_at_index(
-                    p_df,
-                    closed_idx,
-                    ctx_bias,
-                    mac_bias,
-                    sym_cfg,
-                    mode_cfg,
-                    sl_mult_override=best_p["sl_mult"],
-                    tp1_rr_override=best_p["tp1_rr"],
-                    min_score_override=eff_min_score,
-                    live_spread_override=live_spread,
-                )
-
-                if eval_res["decision"] in ("BUY", "SELL") and GLOBAL_CONFIG["enforce_oos_gate"] and not bt["oos_healthy"]:
-                    oos = bt["oos"]
-                    in_s = bt["is"]
-                    eval_res = {
-                        "decision": "NO_SIGNAL",
-                        "reason": f"OOS_EDGE_UNPROVEN (IS PF={in_s['profit_factor']:.2f}, OOS={oos['trades']}t, PF={oos['profit_factor']:.2f}, E={oos['expectancy_r']:+.2f}R)",
-                        "regime": eval_res["regime"],
-                        "score": eval_res["score"],
-                        "zscore": eval_res["zscore"],
-                    }
-
-                if eval_res["decision"] in ("BUY", "SELL"):
-                    if not (eval_res["entry_min"] <= latest_live_price <= eval_res["entry_max"]):
-                        eval_res = {
-                            "decision": "NO_SIGNAL",
-                            "reason": f"OUTSIDE_VALID_ENTRY_ZONE (live={format_price(latest_live_price, int(sym_cfg['digits']))})",
-                            "regime": eval_res["regime"],
-                            "score": eval_res["score"],
-                            "zscore": eval_res["zscore"],
-                        }
-                    else:
-                        live_sl_dist = abs(latest_live_price - eval_res["sl"])
-                        live_tp1_dist = (eval_res["tp1"] - latest_live_price) if eval_res["direction"] == "BUY" else (latest_live_price - eval_res["tp1"])
-                        live_rr1 = live_tp1_dist / max(live_sl_dist, EPS)
-                        if live_rr1 < float(mode_cfg["min_live_tp1_rr"]):
-                            eval_res = {
-                                "decision": "NO_SIGNAL",
-                                "reason": f"LIVE_RR1_DEGRADED ({live_rr1:.2f} < {mode_cfg['min_live_tp1_rr']:.2f})",
-                                "regime": eval_res["regime"],
-                                "score": eval_res["score"],
-                                "zscore": eval_res["zscore"],
-                            }
-                        else:
-                            eval_res["live_rr1"] = round(live_rr1, 2)
-
-                if eval_res["decision"] in ("BUY", "SELL"):
-                    if db.has_recent_same_symbol_signal(symbol, window_min=120):
-                        eval_res = {
-                            "decision": "NO_SIGNAL",
-                            "reason": f"SAME_SYMBOL_ACTIVE_GUARD ({symbol} < 120m)",
-                            "regime": eval_res["regime"],
-                            "score": eval_res["score"],
-                            "zscore": eval_res["zscore"],
-                        }
-                    else:
-                        peer_map = {"BTCUSD": "ETHUSD", "ETHUSD": "BTCUSD", "EURUSD": "XAUUSD", "XAUUSD": "EURUSD"}
-                        peer_sym = peer_map[symbol]
-                        if db.has_recent_correlated_signal(peer_sym, eval_res["direction"], window_min=90):
-                            eval_res = {
-                                "decision": "NO_SIGNAL",
-                                "reason": f"CROSS_ASSET_CORR_GUARD ({symbol}/{peer_sym})",
-                                "regime": eval_res["regime"],
-                                "score": eval_res["score"],
-                                "zscore": eval_res["zscore"],
-                            }
-
-                if eval_res["decision"] in ("BUY", "SELL"):
-                    if daily_count >= GLOBAL_CONFIG["max_daily_signals_total"]:
-                        eval_res = {
-                            "decision": "NO_SIGNAL",
-                            "reason": "DAILY_SIGNAL_CAP_REACHED",
-                            "regime": eval_res["regime"],
-                            "score": eval_res["score"],
-                            "zscore": eval_res["zscore"],
-                        }
-                    else:
-                        ok_cd, cd_reason = db.check_cooldown_and_flipflop(
-                            symbol,
-                            mode_name,
-                            eval_res["direction"],
-                            int(mode_cfg["cooldown_minutes"]),
-                            int(mode_cfg["anti_flip_flop_minutes"]),
-                        )
-                        if not ok_cd:
-                            eval_res = {
-                                "decision": "NO_SIGNAL",
-                                "reason": cd_reason,
-                                "regime": eval_res["regime"],
-                                "score": eval_res["score"],
-                                "zscore": eval_res["zscore"],
-                            }
-
-                snapshots[symbol][mode_name] = eval_res
-
-                if eval_res["decision"] in ("BUY", "SELL"):
-                    sig_payload = {
-                        "timestamp_utc": closed_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "symbol": symbol,
-                        "mode": mode_name,
-                        "direction": eval_res["direction"],
-                        "entry": eval_res["entry"],
-                        "entry_min": eval_res["entry_min"],
-                        "entry_max": eval_res["entry_max"],
-                        "sl": eval_res["sl"],
-                        "tp1": eval_res["tp1"],
-                        "tp2": eval_res["tp2"],
-                        "tp3": eval_res["tp3"],
-                        "lot": eval_res["lot"],
-                        "risk_usd": eval_res["risk_usd"],
-                        "risk_pct": eval_res["risk_pct"],
-                        "live_rr1": eval_res.get("live_rr1", 1.25),
-                        "score": eval_res["score"],
-                        "regime": eval_res["regime"],
-                        "zscore": eval_res["zscore"],
-                        "er": eval_res["er"],
-                        "oos_pf": bt["oos"]["profit_factor"],
-                        "oos_exp": bt["oos"]["expectancy_r"],
-                    }
-
-                    msg = format_signal_notification(sig_payload, int(sym_cfg["digits"]))
-                    send_telegram_message(msg)
-                    send_discord_message(msg)
-                    db.record_signal(sig_payload)
-                    daily_count += 1
-                    signals_sent_this_run += 1
-
-                    auditor.log(
-                        "SIGNAL_DISPATCHED",
-                        symbol,
-                        mode_name,
-                        p_tf,
-                        eval_res["direction"],
-                        eval_res["reason"],
-                        sig_payload,
-                    )
-                else:
-                    auditor.log(
-                        "SIGNAL_EVALUATION",
-                        symbol,
-                        mode_name,
-                        p_tf,
-                        "NO_SIGNAL",
-                        eval_res["reason"],
-                        {"score": eval_res.get("score", 0), "regime": eval_res.get("regime", "-")},
-                    )
-
-        if bt_results:
-            render_backtest_chart(bt_results, GLOBAL_CONFIG["chart_path"])
-            if GLOBAL_CONFIG["send_chart_on_signal"] and signals_sent_this_run > 0:
-                send_telegram_photo(
-                    GLOBAL_CONFIG["chart_path"],
-                    f"📈 Quant Backtest IS vs OOS MT5 Headway ({utc_now().strftime('%Y-%m-%d %H:%M UTC')})",
-                )
-
-        process_telegram_check_command(db, snapshots)
-
-        if outage_reasons:
-            notify_data_outage(db, " | ".join(outage_reasons))
-            if all(snapshots.get(s, {}).get("outage") for s in SYMBOLS_CONFIG):
-                auditor.log("PIPELINE_STATUS", "ALL", "ALL", "ALL", "NO_SIGNAL", "DATA_OUTAGE_SAFE_EXIT")
-
-        db.save_audit_entries(auditor.entries)
-        return 0
-
-    except Exception as exc:
-        err_trace = traceback.format_exc()
-        logger.error("Fatal pipeline error: %s\n%s", exc, err_trace)
-        auditor.log("SYSTEM_ERROR", "ALL", "ALL", "ALL", "ERROR", str(exc))
+    except KeyboardInterrupt:
+        logger.info("Shutdown signal diterima — graceful exit.")
+    finally:
         try:
-            db.save_audit_entries(auditor.entries)
+            if auditor.entries:
+                db.save_audit_entries(auditor.entries)
         except Exception:
             pass
-        send_telegram_message(
-            f"🚨 <b>BOT_ERROR</b>\n<code>{_esc(str(exc)[:280])}</code>\n🕒 <code>{utc_now().strftime('%H:%M UTC')}</code>"
-        )
-        return 1
-    finally:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
+        logger.info("Bot stopped.")
 
 
 if __name__ == "__main__":
-    sys.exit(run_pipeline())
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        logger.exception("Fatal error pada entrypoint")
+        traceback.print_exc()
+        sys.exit(1)
