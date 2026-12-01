@@ -856,10 +856,46 @@ def sanitize_and_validate_ohlcv(
         )
     return df, "OK"
 
+def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
+    """Persist sanitized OHLCV so validation is reproducible across cycles."""
+    try:
+        payload = {
+            "ts": utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "rows": df[["timestamp", "open", "high", "low", "close", "volume"]]
+                     .assign(timestamp=lambda x: x["timestamp"].astype(str))
+                     .to_dict(orient="records"),
+        }
+        db.set_state(f"raw_ohlcv_{symbol}_{tf}", json.dumps(payload, default=str))
+    except Exception as exc:
+        logger.warning("cache_raw_ohlcv gagal %s/%s: %s", symbol, tf, exc)
 
+
+def _load_cached_ohlcv(
+    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 6.0
+) -> Optional[pd.DataFrame]:
+    """Return cached OHLCV if younger than ttl_hours, else None."""
+    raw = db.get_state(f"raw_ohlcv_{symbol}_{tf}")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        cache_ts = datetime.fromisoformat(str(parsed["ts"]).replace("Z", "+00:00"))
+        age_h = (utc_now() - cache_ts).total_seconds() / 3600.0
+        if age_h > ttl_hours:
+            return None
+        df = pd.DataFrame(parsed["rows"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        for col in ("open", "high", "low", "close", "volume"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df.dropna(subset=["timestamp", "open", "high", "low", "close"], inplace=True)
+        return df if not df.empty else None
+    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+        return None
+              
 def fetch_symbol_timeframes_with_failover(
     symbol: str, needed_tfs: List[str], sym_cfg: Dict[str, Any],
     market_open: bool, auditor: ForensicAuditor,
+    db: Optional[SignalDatabase] = None,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, str], Optional[Tuple[float, float]], Dict[str, str]]:
     timeout = float(GLOBAL_CONFIG["http_timeout_sec"])
     frames: Dict[str, pd.DataFrame] = {}
@@ -871,10 +907,18 @@ def fetch_symbol_timeframes_with_failover(
         base_c, quote_c = sym_cfg["swissquote_pair"]
         live_bbo = _fetch_swissquote_bbo(base_c, quote_c, timeout=8.0)
 
-    for tf in needed_tfs:
+        for tf in needed_tfs:
         failure_reasons: List[str] = []
         loaded_df: Optional[pd.DataFrame] = None
         loaded_src = "NONE"
+
+        # Cache-first: gunakan OHLCV cache agar validasi reproducible
+        if db is not None:
+            cached_df = _load_cached_ohlcv(db, symbol, tf, ttl_hours=6.0)
+            if cached_df is not None:
+                frames[tf] = cached_df
+                sources[tf] = "CACHED_RAW"
+                continue
 
         # Path 1 — custom HTTP feed
         env_url = os.getenv(f"DATA_URL_{symbol}_{tf}", "").strip()
@@ -948,6 +992,9 @@ def fetch_symbol_timeframes_with_failover(
             tf_errors[tf] = reason_str
             auditor.log("DATA_FEED", symbol, "ALL", tf, "DATA_OUTAGE", reason_str)
             continue
+
+                if db is not None:
+            _cache_raw_ohlcv(db, symbol, tf, loaded_df)
 
         frames[tf] = loaded_df
         sources[tf] = loaded_src
@@ -2579,8 +2626,9 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             continue
 
         try:
-            frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
-                symbol, needed_tfs, sym_cfg, market_open, auditor,
+                        frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
+                symbol, needed_tfs, sym_cfg, market_open, auditor, db=db,
+            )
             )
         except Exception as exc:
             logger.exception("fetch_symbol_timeframes_with_failover gagal %s: %s", symbol, exc)
