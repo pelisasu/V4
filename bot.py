@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """
-Quantitative XAUUSD Signal Bot for MT5 Headway (V4.2 Final)
-Symbol  : XAUUSD only (Metals, 5-day, CME maintenance aware)
-Engine  : Non-Leaking Multi-TF (M15/H1/H4 Scalp & H1/H4 Swing), Log-OLS t-Stat,
-          Kaufman ER, Variance Ratio, RVWAP, Fresh BOS/ChoCh, Session Killzone,
-          Dual-Fold Walk-Forward + IS/OOS Gate + Fold Adaptive + Divergence Flag
-Data    : Yahoo GC=F + Swissquote spot basis, 60d/6mo/1y windows, raw OHLCV cache
-Risk    : Discrete MT5 Cent Lot Sizing ($28.24), Hard Risk Cap & Margin Guard
-State   : SQLite WAL (trading_signals.db) | HTML-Escaped Telegram /check
+Quantitative XAUUSD Signal Bot — V5.0 Battle-Ready
+Symbol  : XAUUSD only
+Core    : EURUSD H4 macro filter + VWAP pullback + structure bias
+Strategy: 5-factor confluence, tight TP (0.8R/1.5R/2.5R), session-specific
+Risk    : Discrete cent-lot, hard cap, margin guard, walk-forward OOS gate
 """
 
 from __future__ import annotations
@@ -35,9 +32,8 @@ import numpy as np
 import pandas as pd
 import requests
 
-
 # ==============================================================================
-# 1. KONFIGURASI TERPUSAT
+# 1. KONFIGURASI
 # ==============================================================================
 
 EPS: float = 1e-10
@@ -51,21 +47,22 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "risk_per_trade_pct": float(os.getenv("RISK_PER_TRADE_PCT", "1.5")),
     "max_actual_risk_pct": float(os.getenv("MAX_ACTUAL_RISK_PCT", "2.6")),
     "max_margin_usage_pct": float(os.getenv("MAX_MARGIN_USAGE_PCT", "40.0")),
-    "max_daily_signals_total": int(os.getenv("MAX_DAILY_SIGNALS_TOTAL", "10")),
+    "max_daily_signals_total": int(os.getenv("MAX_DAILY_SIGNALS_TOTAL", "6")),
     "public_data_base_url": os.getenv("PUBLIC_DATA_BASE_URL", "").strip().rstrip("/"),
     "http_timeout_sec": float(os.getenv("HTTP_TIMEOUT_SEC", "12.0")),
     "outage_alert_cooldown_min": int(os.getenv("OUTAGE_ALERT_COOLDOWN_MIN", "45")),
     "is_split_ratio": 0.60,
-    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "8")),
-    "min_is_profit_factor": float(os.getenv("MIN_IS_PF", "0.90")),
-    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "5")),
-    "min_oos_trades_swing": int(os.getenv("MIN_OOS_TRADES_SWING", "4")),
-    "min_oos_profit_factor": float(os.getenv("MIN_OOS_PF", "1.08")),
-    "min_oos_expectancy_r": float(os.getenv("MIN_OOS_EXP_R", "0.03")),
-    "min_fold_trades_for_gate": int(os.getenv("MIN_FOLD_TRADES_FOR_GATE", "4")),
-    "max_fold_negative_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.30")),
+    "min_is_trades": int(os.getenv("MIN_IS_TRADES", "6")),
+    "min_is_profit_factor": float(os.getenv("MIN_IS_PF", "0.95")),
+    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "4")),
+    "min_oos_trades_swing": int(os.getenv("MIN_OOS_TRADES_SWING", "3")),
+    "min_oos_profit_factor": float(os.getenv("MIN_OOS_PF", "1.10")),
+    "min_oos_expectancy_r": float(os.getenv("MIN_OOS_EXP_R", "0.05")),
+    "min_fold_trades_for_gate": int(os.getenv("MIN_FOLD_TRADES_FOR_GATE", "3")),
+    "max_fold_negative_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.25")),
     "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
     "raw_ohlcv_ttl_hours": int(os.getenv("RAW_OHLCV_TTL_HOURS", "12")),
+    "eurusd_cache_ttl_hours": int(os.getenv("EURUSD_CACHE_TTL_HOURS", "4")),
     "is_oos_divergence_pf_low": float(os.getenv("IS_OOS_DIV_PF_LOW", "0.80")),
     "is_oos_divergence_pf_high": float(os.getenv("IS_OOS_DIV_PF_HIGH", "2.50")),
     "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
@@ -73,7 +70,6 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "enable_news_blackout": os.getenv("ENABLE_NEWS_BLACKOUT", "true").lower() == "true",
     "news_before_min": 30,
     "news_after_min": 45,
-    "send_chart_on_signal": os.getenv("SEND_CHART_ON_SIGNAL", "false").lower() == "true",
     "max_bt_bars": 5000,
 }
 
@@ -102,30 +98,37 @@ SYMBOLS_CONFIG: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# EURUSD as USD-strength proxy for macro bias
+EURUSD_CFG: Dict[str, Any] = {
+    "digits": 5,
+    "tick_size": 0.00001,
+    "max_single_bar_jump_pct": 0.03,
+    "yahoo_symbol": "EURUSD=X",
+}
+
 MODE_CONFIG: Dict[str, Dict[str, Any]] = {
     "SCALP": {
         "label": "SCALP",
         "primary_tf": "M15",
         "context_tf": "H1",
-        "macro_tf": "H4",
-        "min_score": 72,
-        "cooldown_minutes": 45,
-        "anti_flip_flop_minutes": 90,
-        "sl_atr_mult": 1.60,
-        "max_sl_atr_mult": 2.35,
-        "tp_rr": (1.25, 2.10, 3.10),
-        "min_live_tp1_rr": 1.05,
-        "min_adx": 18.5,
-        "min_er": 0.23,
-        "zscore_entry_cap": 2.20,
-        "vwap_atr_cap": 2.35,
-        "entry_zone_atr_mult": 0.30,
-        "entry_zone_max_pct": 0.0045,
+        "macro_tf": None,  # external EURUSD H4
+        "min_score": 78,
+        "cooldown_minutes": 60,
+        "anti_flip_flop_minutes": 120,
+        "sl_atr_mult": 1.20,
+        "max_sl_atr_mult": 1.80,
+        "tp_rr": (0.80, 1.50, 2.50),
         "tp_weights": (0.40, 0.35, 0.25),
-        "grid_sl_mults": [1.45, 1.65, 1.90],
-        "grid_tp1_rrs": [1.15, 1.30, 1.50],
-        "grid_min_scores": [70, 74],
-        "max_hold_bars": 28,
+        "min_adx": 22.0,
+        "min_er": 0.30,
+        "vwap_proximity_atr": 0.50,   # MUST be within this ATR of VWAP to enter
+        "vwap_max_dist_atr": 1.30,    # hard reject beyond this
+        "entry_zone_atr_mult": 0.20,
+        "entry_zone_max_pct": 0.0030,
+        "grid_sl_mults": [1.10, 1.20, 1.40],
+        "grid_tp1_rrs": [0.75, 0.85, 1.00],
+        "grid_min_scores": [78, 82],
+        "max_hold_bars": 16,
         "cooldown_bars": 2,
     },
     "SWING": {
@@ -133,24 +136,23 @@ MODE_CONFIG: Dict[str, Dict[str, Any]] = {
         "primary_tf": "H1",
         "context_tf": "H4",
         "macro_tf": None,
-        "min_score": 72,
-        "cooldown_minutes": 180,
-        "anti_flip_flop_minutes": 360,
-        "sl_atr_mult": 2.00,
-        "max_sl_atr_mult": 2.80,
-        "tp_rr": (1.50, 2.60, 4.00),
-        "min_live_tp1_rr": 1.25,
-        "min_adx": 19.5,
-        "min_er": 0.22,
-        "zscore_entry_cap": 2.35,
-        "vwap_atr_cap": 2.55,
-        "entry_zone_atr_mult": 0.35,
-        "entry_zone_max_pct": 0.0080,
-        "tp_weights": (0.35, 0.35, 0.30),
-        "grid_sl_mults": [1.80, 2.05, 2.35],
-        "grid_tp1_rrs": [1.35, 1.55, 1.80],
-        "grid_min_scores": [70, 74],
-        "max_hold_bars": 48,
+        "min_score": 78,
+        "cooldown_minutes": 240,
+        "anti_flip_flop_minutes": 480,
+        "sl_atr_mult": 1.80,
+        "max_sl_atr_mult": 2.40,
+        "tp_rr": (1.00, 2.00, 3.50),
+        "tp_weights": (0.40, 0.35, 0.25),
+        "min_adx": 22.0,
+        "min_er": 0.30,
+        "vwap_proximity_atr": 0.60,
+        "vwap_max_dist_atr": 1.40,
+        "entry_zone_atr_mult": 0.25,
+        "entry_zone_max_pct": 0.0050,
+        "grid_sl_mults": [1.60, 1.80, 2.00],
+        "grid_tp1_rrs": [0.90, 1.00, 1.15],
+        "grid_min_scores": [78, 82],
+        "max_hold_bars": 36,
         "cooldown_bars": 2,
     },
 }
@@ -163,7 +165,7 @@ MAX_IDENTICAL_BARS: int = 8
 
 
 # ==============================================================================
-# 2. LOGGING & AUDIT FORENSIK
+# 2. LOGGING & AUDIT
 # ==============================================================================
 
 logging.basicConfig(
@@ -191,25 +193,12 @@ class ForensicAuditor:
     def __init__(self) -> None:
         self.entries: List[AuditEntry] = []
 
-    def log(
-        self,
-        category: str,
-        symbol: str,
-        mode: str,
-        timeframe: str,
-        status: str,
-        reason: str,
-        details: Optional[Dict[str, Any]] = None,
-    ) -> None:
+    def log(self, category: str, symbol: str, mode: str, timeframe: str,
+            status: str, reason: str, details: Optional[Dict[str, Any]] = None) -> None:
         entry = AuditEntry(
             timestamp_utc=utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            category=category,
-            symbol=symbol,
-            mode=mode,
-            timeframe=timeframe,
-            status=status,
-            reason=reason,
-            details=details or {},
+            category=category, symbol=symbol, mode=mode, timeframe=timeframe,
+            status=status, reason=reason, details=details or {},
         )
         self.entries.append(entry)
         forensic_audit_log(entry)
@@ -217,14 +206,9 @@ class ForensicAuditor:
 
 def forensic_audit_log(entry: AuditEntry) -> None:
     payload = {
-        "ts": entry.timestamp_utc,
-        "cat": entry.category,
-        "sym": entry.symbol,
-        "mode": entry.mode,
-        "tf": entry.timeframe,
-        "status": entry.status,
-        "reason": entry.reason,
-        "details": entry.details,
+        "ts": entry.timestamp_utc, "cat": entry.category, "sym": entry.symbol,
+        "mode": entry.mode, "tf": entry.timeframe, "status": entry.status,
+        "reason": entry.reason, "details": entry.details,
     }
     logger.info("FORENSIC_AUDIT | %s", json.dumps(payload, ensure_ascii=False, default=str))
 
@@ -255,10 +239,15 @@ def is_market_open(market_type: str, now_dt: Optional[datetime] = None) -> Tuple
 
 
 def is_scalp_session_liquid(market_type: str, mode_label: str, dt_utc: datetime) -> bool:
+    """V5.0: SCALP restricted to London open + NY morning (high-probability windows)."""
     if market_type == "CRYPTO_24_7" or mode_label != "SCALP":
         return True
     hm = (dt_utc.hour, dt_utc.minute)
-    return (6, 30) <= hm <= (17, 30)
+    if (7, 0) <= hm <= (10, 0):
+        return True
+    if (13, 0) <= hm <= (15, 30):
+        return True
+    return False
 
 
 def round_to_tick(price: float, tick_size: float, digits: int) -> float:
@@ -324,10 +313,8 @@ def calculate_lot_and_risk(
 
     target_risk_usd = max(0.0, balance_usd * (risk_pct / 100.0))
     raw_lot = target_risk_usd / max(risk_per_lot_usd, EPS)
-    lot = quantize_lot(
-        raw_lot, float(sym_cfg["lot_min"]),
-        float(sym_cfg["lot_step"]), float(sym_cfg["lot_max"]),
-    )
+    lot = quantize_lot(raw_lot, float(sym_cfg["lot_min"]),
+                       float(sym_cfg["lot_step"]), float(sym_cfg["lot_max"]))
     actual_risk_usd = lot * risk_per_lot_usd
     actual_risk_pct = (actual_risk_usd / max(balance_usd, EPS)) * 100.0
 
@@ -356,25 +343,25 @@ def validate_price_order(
     tol = min_stop_dist * 1e-6
     if direction == "BUY":
         if not (sl < entry < tp1 < tp2 < tp3):
-            return False, f"ORDER_BROKEN_BUY: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
+            return False, f"ORDER_BROKEN_BUY"
         if (entry - sl) < min_stop_dist - tol:
-            return False, f"SL_TOO_TIGHT_BUY: dist={entry - sl:.6f} < min={min_stop_dist:.6f}"
+            return False, f"SL_TOO_TIGHT_BUY"
         if (tp1 - entry) < min_stop_dist - tol:
-            return False, f"TP1_TOO_TIGHT_BUY: dist={tp1 - entry:.6f} < min={min_stop_dist:.6f}"
+            return False, f"TP1_TOO_TIGHT_BUY"
     elif direction == "SELL":
         if not (sl > entry > tp1 > tp2 > tp3):
-            return False, f"ORDER_BROKEN_SELL: SL={sl}, E={entry}, TP1={tp1}, TP2={tp2}, TP3={tp3}"
+            return False, f"ORDER_BROKEN_SELL"
         if (sl - entry) < min_stop_dist - tol:
-            return False, f"SL_TOO_TIGHT_SELL: dist={sl - entry:.6f} < min={min_stop_dist:.6f}"
+            return False, f"SL_TOO_TIGHT_SELL"
         if (entry - tp1) < min_stop_dist - tol:
-            return False, f"TP1_TOO_TIGHT_SELL: dist={entry - tp1:.6f} < min={min_stop_dist:.6f}"
+            return False, f"TP1_TOO_TIGHT_SELL"
     else:
         return False, f"UNKNOWN_DIRECTION:{direction}"
     return True, "VALID_PRICE_ORDER"
 
 
 # ==============================================================================
-# 4. PERSISTENSI SQLITE
+# 4. DATABASE
 # ==============================================================================
 
 class SignalDatabase:
@@ -446,38 +433,6 @@ class SignalDatabase:
         ).fetchone()
         return int(row["cnt"]) if row else 0
 
-    def has_recent_same_symbol_signal(self, symbol: str, window_min: int = 120) -> bool:
-        cutoff = utc_now().timestamp() - window_min * 60
-        rows = self.conn.execute(
-            "SELECT created_at FROM signals WHERE symbol = ? ORDER BY id DESC LIMIT 4",
-            (symbol,),
-        ).fetchall()
-        for r in rows:
-            try:
-                dt = datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
-                if dt.timestamp() >= cutoff:
-                    return True
-            except ValueError:
-                continue
-        return False
-
-    def has_recent_correlated_signal(
-        self, peer_symbol: str, direction: str, window_min: int = 90
-    ) -> bool:
-        cutoff = utc_now().timestamp() - window_min * 60
-        rows = self.conn.execute(
-            "SELECT direction, created_at FROM signals WHERE symbol = ? ORDER BY id DESC LIMIT 6",
-            (peer_symbol,),
-        ).fetchall()
-        for r in rows:
-            try:
-                dt = datetime.fromisoformat(str(r["created_at"]).replace("Z", "+00:00"))
-                if dt.timestamp() >= cutoff and str(r["direction"]) == direction:
-                    return True
-            except ValueError:
-                continue
-        return False
-
     def get_cooldown_info(self, symbol: str, mode: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
             "SELECT * FROM cooldowns WHERE symbol = ? AND mode = ?",
@@ -543,11 +498,8 @@ class SignalDatabase:
         if not entries:
             return
         rows = [
-            (
-                e.timestamp_utc, e.category, e.symbol, e.mode, e.timeframe,
-                e.status, e.reason,
-                json.dumps(e.details, ensure_ascii=False, default=str),
-            )
+            (e.timestamp_utc, e.category, e.symbol, e.mode, e.timeframe,
+             e.status, e.reason, json.dumps(e.details, ensure_ascii=False, default=str))
             for e in entries
         ]
         self.conn.executemany(
@@ -566,18 +518,16 @@ class SignalDatabase:
 
 
 # ==============================================================================
-# 5. KALENDER MAKRO & SUMBER DATA
+# 5. KALENDER MAKRO & DATA FEED
 # ==============================================================================
 
-def _http_get_json(
-    url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 12.0
-) -> Optional[Any]:
+def _http_get_json(url: str, params: Optional[Dict[str, Any]] = None, timeout: float = 12.0) -> Optional[Any]:
     backoff = 1.0
     for _ in range(3):
         try:
             resp = requests.get(
                 url, params=params, timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/4.2)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; QuantHeadwayBot/5.0)"},
             )
             if resp.status_code == 200:
                 return resp.json()
@@ -592,9 +542,7 @@ def _http_get_json(
     return None
 
 
-def fetch_high_impact_events(
-    db: SignalDatabase, auditor: ForensicAuditor
-) -> List[Dict[str, Any]]:
+def fetch_high_impact_events(db: SignalDatabase, auditor: ForensicAuditor) -> List[Dict[str, Any]]:
     if not GLOBAL_CONFIG["enable_news_blackout"]:
         return []
     cached_at = db.get_state("ff_calendar_cached_at")
@@ -607,16 +555,12 @@ def fetch_high_impact_events(
                 return json.loads(cached_json)
         except (ValueError, json.JSONDecodeError):
             pass
-    raw = _http_get_json(
-        "https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=8.0
-    )
+    raw = _http_get_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=8.0)
     if isinstance(raw, list):
         filtered: List[Dict[str, Any]] = []
         for ev in raw:
-            if (
-                str(ev.get("impact", "")).strip() == "High"
-                and str(ev.get("country", "")).strip() == "USD"
-            ):
+            if (str(ev.get("impact", "")).strip() == "High"
+                    and str(ev.get("country", "")).strip() == "USD"):
                 dt_str = str(ev.get("date", "")).strip()
                 try:
                     ev_utc = datetime.fromisoformat(dt_str).astimezone(timezone.utc)
@@ -635,9 +579,7 @@ def fetch_high_impact_events(
     return json.loads(cached_json) if cached_json else []
 
 
-def check_news_blackout(
-    currencies: Tuple[str, ...], events: List[Dict[str, Any]]
-) -> Tuple[bool, str]:
+def check_news_blackout(currencies: Tuple[str, ...], events: List[Dict[str, Any]]) -> Tuple[bool, str]:
     if not events:
         return False, "OK"
     now = utc_now()
@@ -656,10 +598,7 @@ def check_news_blackout(
     return False, "OK"
 
 
-def _fetch_yahoo_chart_ohlcv(
-    yahoo_sym: str, tf: str, timeout: float
-) -> Optional[pd.DataFrame]:
-    # PATCH — Yahoo API limits: 5m/15m max 60d, 1h max 730d
+def _fetch_yahoo_chart_ohlcv(yahoo_sym: str, tf: str, timeout: float) -> Optional[pd.DataFrame]:
     cfg_map = {
         "M5": ("5m", "1mo"),
         "M15": ("15m", "60d"),
@@ -683,8 +622,7 @@ def _fetch_yahoo_chart_ohlcv(
         q = res["indicators"]["quote"][0]
         df = pd.DataFrame({
             "timestamp": pd.to_datetime(ts_list, unit="s", utc=True),
-            "open": q["open"], "high": q["high"], "low": q["low"],
-            "close": q["close"],
+            "open": q["open"], "high": q["high"], "low": q["low"], "close": q["close"],
             "volume": q.get("volume", [0] * len(ts_list)),
         }).dropna(subset=["timestamp", "open", "high", "low", "close"])
         if tf == "H4":
@@ -701,9 +639,7 @@ def _fetch_yahoo_chart_ohlcv(
         return None
 
 
-def _fetch_swissquote_bbo(
-    base: str, quote: str, timeout: float
-) -> Optional[Tuple[float, float]]:
+def _fetch_swissquote_bbo(base: str, quote: str, timeout: float) -> Optional[Tuple[float, float]]:
     data = _http_get_json(
         f"https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/{base}/{quote}",
         timeout=timeout,
@@ -732,9 +668,8 @@ def _fetch_custom_http_feed(url: str, timeout: float) -> Optional[pd.DataFrame]:
     if not url.lower().startswith(("http://", "https://")):
         return None
     try:
-        resp = requests.get(
-            url, timeout=timeout, headers={"User-Agent": "QuantHeadwayBot/4.2"}
-        )
+        resp = requests.get(url, timeout=timeout,
+                            headers={"User-Agent": "QuantHeadwayBot/5.0"})
         if resp.status_code != 200:
             return None
         txt = resp.text.strip()
@@ -768,13 +703,9 @@ def sanitize_and_validate_ohlcv(
                     num_ts = pd.to_numeric(df[cand], errors="coerce")
                     med_v = num_ts.dropna().median() if not num_ts.dropna().empty else 0.0
                     unit = "ms" if med_v > 1e11 else "s"
-                    df["timestamp"] = pd.to_datetime(
-                        num_ts, unit=unit, utc=True, errors="coerce"
-                    )
+                    df["timestamp"] = pd.to_datetime(num_ts, unit=unit, utc=True, errors="coerce")
                 else:
-                    df["timestamp"] = pd.to_datetime(
-                        df[cand], utc=True, errors="coerce"
-                    )
+                    df["timestamp"] = pd.to_datetime(df[cand], utc=True, errors="coerce")
                 break
     else:
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
@@ -795,8 +726,7 @@ def sanitize_and_validate_ohlcv(
     df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
     df = df[(df["open"] > 0) & (df["high"] > 0) & (df["low"] > 0) & (df["close"] > 0)]
     df = df.drop_duplicates(subset=["timestamp"], keep="last")
-    df = df.sort_values("timestamp")
-    df = df.reset_index(drop=True)
+    df = df.sort_values("timestamp").reset_index(drop=True)
     dropped_rows = before_clean - len(df)
     if len(df) < MIN_BARS_REQUIRED[tf]:
         return None, f"INSUFFICIENT_BARS ({len(df)} < {MIN_BARS_REQUIRED[tf]})"
@@ -820,14 +750,12 @@ def sanitize_and_validate_ohlcv(
     max_jump = float(sym_cfg["max_single_bar_jump_pct"])
     returns = df["close"].pct_change().abs().fillna(0.0)
     bar_ranges = (df["high"] - df["low"]).abs()
-    local_med_atr = (
-        bar_ranges.rolling(20, min_periods=5).median().shift(1).bfill().clip(lower=tick_size)
-    )
+    local_med_atr = bar_ranges.rolling(20, min_periods=5).median().shift(1).bfill().clip(lower=tick_size)
     latest_jump = float(returns.iloc[-1])
     latest_range = float(bar_ranges.iloc[-1])
     latest_med = float(local_med_atr.iloc[-1])
     if latest_jump > max_jump and latest_range > 8.5 * latest_med:
-        return None, f"ANOMALY_SPIKE_LATEST (jump={latest_jump:.4f}, range={latest_range:.6f})"
+        return None, f"ANOMALY_SPIKE_LATEST"
     spike_mask = (returns > max_jump) & (bar_ranges > 9.0 * local_med_atr)
     spike_count = int(spike_mask.iloc[:-1].sum())
     if spike_count > 0:
@@ -837,14 +765,10 @@ def sanitize_and_validate_ohlcv(
                 loc_atr = float(local_med_atr.iloc[idx])
                 cap = prev_c * (1.0 + max_jump) if df.at[idx, "close"] > prev_c else prev_c * (1.0 - max_jump)
                 df.at[idx, "close"] = cap
-                df.at[idx, "high"] = min(
-                    float(df.at[idx, "high"]),
-                    max(float(df.at[idx, "open"]), cap) + 3.0 * loc_atr,
-                )
-                df.at[idx, "low"] = max(
-                    float(df.at[idx, "low"]),
-                    min(float(df.at[idx, "open"]), cap) - 3.0 * loc_atr,
-                )
+                df.at[idx, "high"] = min(float(df.at[idx, "high"]),
+                                          max(float(df.at[idx, "open"]), cap) + 3.0 * loc_atr)
+                df.at[idx, "low"] = max(float(df.at[idx, "low"]),
+                                         min(float(df.at[idx, "open"]), cap) - 3.0 * loc_atr)
     tf_sec = TIMEFRAME_SECONDS[tf]
     last_ts = df["timestamp"].iloc[-1].to_pydatetime()
     age_sec = (utc_now() - last_ts).total_seconds()
@@ -857,18 +781,16 @@ def sanitize_and_validate_ohlcv(
     tail_closes = df["close"].tail(MAX_IDENTICAL_BARS)
     tail_ranges = (df["high"] - df["low"]).tail(MAX_IDENTICAL_BARS)
     if tail_closes.nunique() == 1 and (tail_ranges <= EPS).all():
-        return None, f"STALE_FLATLINE ({MAX_IDENTICAL_BARS}_IDENTICAL_ZERO_RANGE_BARS)"
+        return None, f"STALE_FLATLINE"
     if dropped_rows > 0 or spike_count > 0:
-        auditor.log(
-            "DATA_HYGIENE", symbol, "ALL", tf, "SANITIZED",
-            "Cleaned bad rows or historical spikes",
-            {"dropped_rows": dropped_rows, "sanitized_spikes": spike_count, "bars": len(df)},
-        )
+        auditor.log("DATA_HYGIENE", symbol, "ALL", tf, "SANITIZED",
+                    "Cleaned bad rows or spikes",
+                    {"dropped_rows": dropped_rows, "sanitized_spikes": spike_count, "bars": len(df)})
     return df, "OK"
 
 
 # ==============================================================================
-# 5b. RAW OHLCV CACHE
+# 5b. RAW CACHE
 # ==============================================================================
 
 def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame) -> None:
@@ -886,9 +808,7 @@ def _cache_raw_ohlcv(db: SignalDatabase, symbol: str, tf: str, df: pd.DataFrame)
         logger.warning("cache_raw_ohlcv gagal %s/%s: %s", symbol, tf, exc)
 
 
-def _load_cached_ohlcv(
-    db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 12.0
-) -> Optional[pd.DataFrame]:
+def _load_cached_ohlcv(db: SignalDatabase, symbol: str, tf: str, ttl_hours: float = 12.0) -> Optional[pd.DataFrame]:
     raw = db.get_state(f"raw_ohlcv_{symbol}_{tf}")
     if not raw:
         return None
@@ -903,15 +823,50 @@ def _load_cached_ohlcv(
         for col in ("open", "high", "low", "close", "volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
-        df = df.sort_values("timestamp")
-        df = df.reset_index(drop=True)
+        df = df.sort_values("timestamp").reset_index(drop=True)
         return df if not df.empty else None
     except (json.JSONDecodeError, KeyError, ValueError, TypeError):
         return None
 
 
 # ==============================================================================
-# 5c. FETCH TIMEFRAMES
+# 5c. EURUSD MACRO FEED (USD strength proxy)
+# ==============================================================================
+
+def _fetch_eurusd_h4(db: SignalDatabase, auditor: ForensicAuditor) -> Optional[pd.DataFrame]:
+    """Fetch EURUSD H4 as USD-strength proxy. Returns indicator-enriched df or None."""
+    cfg = EURUSD_CFG
+    cached = _load_cached_ohlcv(db, "EURUSD", "H4", ttl_hours=float(GLOBAL_CONFIG["eurusd_cache_ttl_hours"]))
+    if cached is not None:
+        return compute_indicators(cached, tick_size=float(cfg["tick_size"]))
+    raw = _fetch_yahoo_chart_ohlcv(cfg["yahoo_symbol"], "H4", timeout=12.0)
+    if raw is None or raw.empty:
+        auditor.log("MACRO_FEED", "EURUSD", "ALL", "H4", "DATA_OUTAGE", "FETCH_FAILED")
+        return None
+    clean, reason = sanitize_and_validate_ohlcv(
+        raw, "EURUSD", "H4", cfg, market_open=True, auditor=auditor,
+        allow_exchange_delay_sec=720.0,
+    )
+    if clean is None:
+        auditor.log("MACRO_FEED", "EURUSD", "ALL", "H4", "DATA_OUTAGE", reason)
+        return None
+    _cache_raw_ohlcv(db, "EURUSD", "H4", clean)
+    return compute_indicators(clean, tick_size=float(cfg["tick_size"]))
+
+
+def classify_eurusd_bias(eurusd_df: Optional[pd.DataFrame], ts: pd.Timestamp) -> str:
+    """EURUSD BULL => USD weak => XAU bullish favorable."""
+    if eurusd_df is None or eurusd_df.empty:
+        return "RANGE"
+    ts_ns = eurusd_df["timestamp"].astype("int64").to_numpy()
+    idx = int(np.searchsorted(ts_ns, ts.value, side="right")) - 1
+    if idx < 30:
+        return "RANGE"
+    return classify_row_bias(eurusd_df.iloc[idx])
+
+
+# ==============================================================================
+# 5d. FETCH TIMEFRAMES
 # ==============================================================================
 
 def fetch_symbol_timeframes_with_failover(
@@ -939,9 +894,7 @@ def fetch_symbol_timeframes_with_failover(
         if env_url:
             raw_df = _fetch_custom_http_feed(env_url, timeout)
             if raw_df is not None:
-                clean_df, reason = sanitize_and_validate_ohlcv(
-                    raw_df, symbol, tf, sym_cfg, market_open, auditor
-                )
+                clean_df, reason = sanitize_and_validate_ohlcv(raw_df, symbol, tf, sym_cfg, market_open, auditor)
                 if clean_df is not None:
                     loaded_df, loaded_src = clean_df, "HTTP_CUSTOM"
                 else:
@@ -962,9 +915,7 @@ def fetch_symbol_timeframes_with_failover(
                         if abs(diff) <= 150.0:
                             basis_adj = diff
                         else:
-                            failure_reasons.append(
-                                f"YAHOO_GC:BASIS_OUT_OF_RANGE({diff:+.2f})"
-                            )
+                            failure_reasons.append(f"YAHOO_GC:BASIS_OUT_OF_RANGE({diff:+.2f})")
                             abort_yahoo = True
                 elif live_bbo is None and market_open:
                     failure_reasons.append("YAHOO_GC:NO_SWISSQUOTE_BBO_TO_ANCHOR")
@@ -972,8 +923,7 @@ def fetch_symbol_timeframes_with_failover(
                 if not abort_yahoo:
                     clean_df, reason = sanitize_and_validate_ohlcv(
                         raw_df, symbol, tf, sym_cfg, market_open, auditor,
-                        basis_offset=basis_adj,
-                        allow_exchange_delay_sec=exchange_delay,
+                        basis_offset=basis_adj, allow_exchange_delay_sec=exchange_delay,
                     )
                     if clean_df is not None:
                         loaded_df, loaded_src = clean_df, "YAHOO_GC_SPOT_ADJ"
@@ -987,9 +937,7 @@ def fetch_symbol_timeframes_with_failover(
             if csv_path.exists():
                 try:
                     raw_local = pd.read_csv(csv_path)
-                    clean_df, reason = sanitize_and_validate_ohlcv(
-                        raw_local, symbol, tf, sym_cfg, market_open, auditor
-                    )
+                    clean_df, reason = sanitize_and_validate_ohlcv(raw_local, symbol, tf, sym_cfg, market_open, auditor)
                     if clean_df is not None:
                         loaded_df, loaded_src = clean_df, "LOCAL_CSV"
                     else:
@@ -1010,7 +958,7 @@ def fetch_symbol_timeframes_with_failover(
 
 
 # ==============================================================================
-# 6. FITUR KUANTITATIF
+# 6. INDIKATOR & STRUKTUR
 # ==============================================================================
 
 def _rolling_ols_tstat_log(series: pd.Series, window: int = 20) -> pd.Series:
@@ -1046,28 +994,18 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     out["ema200"] = close.ewm(span=200, adjust=False).mean()
 
     prev_close = close.shift(1)
-    tr = pd.concat(
-        [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
-    ).max(axis=1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
     out["atr14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=min_atr)
     out["atr_rank"] = out["atr14"].rolling(100, min_periods=20).rank(pct=True).fillna(0.5)
 
     up_move = high.diff()
     down_move = -low.diff()
-    plus_dm = pd.Series(
-        np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=out.index
-    )
-    minus_dm = pd.Series(
-        np.where((down_move > up_move) & (down_move > 0), down_move, 0.0),
-        index=out.index,
-    )
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=out.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=out.index)
     tr_smooth = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().clip(lower=min_atr)
     out["plus_di"] = 100.0 * (plus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_smooth)
     out["minus_di"] = 100.0 * (minus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / tr_smooth)
-    dx = 100.0 * (
-        (out["plus_di"] - out["minus_di"]).abs()
-        / (out["plus_di"] + out["minus_di"] + EPS)
-    )
+    dx = 100.0 * ((out["plus_di"] - out["minus_di"]).abs() / (out["plus_di"] + out["minus_di"] + EPS))
     out["adx14"] = dx.ewm(alpha=1.0 / 14.0, adjust=False).mean().fillna(15.0)
 
     delta = close.diff()
@@ -1111,9 +1049,8 @@ def compute_indicators(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
     return out
 
 
-def analyze_structure_at_index(
-    df: pd.DataFrame, end_idx: int, left: int = 3, right: int = 3, lookback: int = 75
-) -> Dict[str, Any]:
+def analyze_structure_at_index(df: pd.DataFrame, end_idx: int,
+                                left: int = 3, right: int = 3, lookback: int = 75) -> Dict[str, Any]:
     start_idx = max(0, end_idx - lookback)
     highs, lows, closes = df["high"].values, df["low"].values, df["close"].values
     swing_highs: List[Tuple[int, float]] = []
@@ -1168,32 +1105,6 @@ def analyze_structure_at_index(
     }
 
 
-def evaluate_wick_fakeout(
-    df: pd.DataFrame, end_idx: int, structure: Dict[str, Any], candidate_dir: str
-) -> Tuple[int, str]:
-    sh = float(structure["last_swing_high"])
-    sl = float(structure["last_swing_low"])
-    bull_sweep, bear_sweep = False, False
-    for idx in range(max(0, end_idx - 1), end_idx + 1):
-        row = df.iloc[idx]
-        body = max(float(row["candle_body"]), EPS)
-        if float(row["low"]) < sl and float(row["close"]) > sl and float(row["lower_wick"]) > 1.30 * body:
-            bull_sweep = True
-        if float(row["high"]) > sh and float(row["close"]) < sh and float(row["upper_wick"]) > 1.30 * body:
-            bear_sweep = True
-    if candidate_dir == "BUY":
-        if bull_sweep and not bear_sweep:
-            return 6, "BULL_SWEEP_CONFIRMED"
-        if bear_sweep:
-            return -12, "BEAR_TRAP_WICK_WARNING"
-    elif candidate_dir == "SELL":
-        if bear_sweep and not bull_sweep:
-            return 6, "BEAR_SWEEP_CONFIRMED"
-        if bull_sweep:
-            return -12, "BULL_TRAP_WICK_WARNING"
-    return 0, "NEUTRAL_WICK"
-
-
 def classify_regime(row: pd.Series) -> str:
     adx = float(row["adx14"])
     atr = float(row["atr14"])
@@ -1213,16 +1124,6 @@ def classify_regime(row: pd.Series) -> str:
     return "RANGE"
 
 
-def get_closed_bar_index(df: pd.DataFrame, tf: str) -> int:
-    if len(df) < 3:
-        return len(df) - 1
-    tf_sec = TIMEFRAME_SECONDS[tf]
-    last_ts = df["timestamp"].iloc[-1].to_pydatetime()
-    if (utc_now() - last_ts).total_seconds() < tf_sec - 5:
-        return len(df) - 2
-    return len(df) - 1
-
-
 def classify_row_bias(row: pd.Series) -> str:
     ema21, ema50 = float(row["ema21"]), float(row["ema50"])
     close_p, atr = float(row["close"]), float(row["atr14"])
@@ -1235,10 +1136,18 @@ def classify_row_bias(row: pd.Series) -> str:
     return "RANGE"
 
 
-def get_closed_context_pos(
-    ctx_ts_ns: np.ndarray, primary_open_ts: pd.Timestamp,
-    primary_tf: str, context_tf: str,
-) -> int:
+def get_closed_bar_index(df: pd.DataFrame, tf: str) -> int:
+    if len(df) < 3:
+        return len(df) - 1
+    tf_sec = TIMEFRAME_SECONDS[tf]
+    last_ts = df["timestamp"].iloc[-1].to_pydatetime()
+    if (utc_now() - last_ts).total_seconds() < tf_sec - 5:
+        return len(df) - 2
+    return len(df) - 1
+
+
+def get_closed_context_pos(ctx_ts_ns: np.ndarray, primary_open_ts: pd.Timestamp,
+                            primary_tf: str, context_tf: str) -> int:
     cutoff_open_ns = (
         primary_open_ts.value
         + (TIMEFRAME_SECONDS[primary_tf] - TIMEFRAME_SECONDS[context_tf]) * 1_000_000_000
@@ -1246,67 +1155,70 @@ def get_closed_context_pos(
     return int(np.searchsorted(ctx_ts_ns, cutoff_open_ns, side="right")) - 1
 
 
-def get_tf_bias_non_leaking(
-    df: pd.DataFrame, primary_open_ts: pd.Timestamp,
-    primary_tf: str, context_tf: str,
-) -> str:
-    ts_ns = df["timestamp"].astype("int64").to_numpy()
-    idx = get_closed_context_pos(ts_ns, primary_open_ts, primary_tf, context_tf)
-    if idx < 30:
-        return "RANGE"
-    row = df.iloc[idx]
-    row_bias = classify_row_bias(row)
-    struct = analyze_structure_at_index(df, idx)
-    if row_bias == "BULL" and struct["bias"] in ("BULL", "RANGE"):
-        return "BULL"
-    if row_bias == "BEAR" and struct["bias"] in ("BEAR", "RANGE"):
-        return "BEAR"
-    if row_bias == "RANGE" and struct["bias"] in ("BULL", "BEAR"):
-        return struct["bias"]
-    return "RANGE"
-
-
 # ==============================================================================
-# 7. MESIN EVALUASI SINYAL
+# 7. MESIN EVALUASI V5.0 — 5-FAKTOR KONFLUEN
 # ==============================================================================
 
 def evaluate_setup_at_index(
     primary_df: pd.DataFrame, end_idx: int, context_bias: str,
-    macro_bias: Optional[str], sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
+    eurusd_bias: str, sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
     sl_mult_override: Optional[float] = None, tp1_rr_override: Optional[float] = None,
     min_score_override: Optional[int] = None,
-    live_spread_override: Optional[float] = None,
 ) -> Dict[str, Any]:
+    """
+    V5.0 5-factor scoring (max 100):
+      30 — Structure (BOS/ChOCh fresh or bias aligned)
+      25 — Trend (EMA stack + t-stat)
+      20 — VWAP pullback (must be near VWAP)
+      15 — EURUSD macro alignment (USD strength proxy)
+      10 — Context TF bias alignment
+      +5 — Volume bonus (vol_z)
+    Hard gates: regime, ADX, ER, VWAP distance, macro conflict, context conflict.
+    """
     row = primary_df.iloc[end_idx]
     regime = classify_regime(row)
-    adx, plus_di, minus_di = float(row["adx14"]), float(row["plus_di"]), float(row["minus_di"])
-    rsi, zscore, vol_z = float(row["rsi14"]), float(row["zscore20"]), float(row["vol_z20"])
+    adx = float(row["adx14"])
+    plus_di, minus_di = float(row["plus_di"]), float(row["minus_di"])
+    rsi = float(row["rsi14"])
+    zscore = float(row["zscore20"])
+    vol_z = float(row["vol_z20"])
     vwap_dist_atr = float(row["vwap_dist_atr"])
     er20, vr4, tstat = float(row["er20"]), float(row["vr4"]), float(row["slope_tstat20"])
     atr = float(row["atr14"])
     ema9, ema21, ema50 = float(row["ema9"]), float(row["ema21"]), float(row["ema50"])
     close_p, open_p = float(row["close"]), float(row["open"])
     body_ratio = float(row["body_ratio"])
+    lower_wick = float(row["lower_wick"])
+    upper_wick = float(row["upper_wick"])
+    candle_range = float(row["candle_range"])
 
     min_score = int(min_score_override if min_score_override is not None else mode_cfg["min_score"])
     sl_mult = float(sl_mult_override if sl_mult_override is not None else mode_cfg["sl_atr_mult"])
     max_sl_mult = float(mode_cfg["max_sl_atr_mult"])
     tp_rr = mode_cfg["tp_rr"]
     if tp1_rr_override is not None:
-        tp_rr = (
-            float(tp1_rr_override),
-            float(tp1_rr_override) + 0.85,
-            float(tp1_rr_override) + 1.85,
-        )
+        tp_rr = (float(tp1_rr_override),
+                 float(tp1_rr_override) + 0.70,
+                 float(tp1_rr_override) + 1.70)
 
+    # --- HARD GATES ---
     if regime in ("CHOPPY", "HIGH_VOL_SPIKE"):
-        return {"decision": "NO_SIGNAL", "reason": f"REGIME_FILTER ({regime}, ER={er20:.2f})",
+        return {"decision": "NO_SIGNAL",
+                "reason": f"REGIME_FILTER ({regime}, ER={er20:.2f})",
                 "regime": regime, "score": 0, "zscore": zscore, "er": er20}
-    if adx < float(mode_cfg["min_adx"]) and abs(tstat) < 2.2:
-        return {"decision": "NO_SIGNAL", "reason": f"WEAK_TREND (ADX={adx:.1f}, t={tstat:+.1f})",
+    if adx < float(mode_cfg["min_adx"]):
+        return {"decision": "NO_SIGNAL",
+                "reason": f"ADX_LOW ({adx:.1f} < {mode_cfg['min_adx']})",
                 "regime": regime, "score": 0, "zscore": zscore, "er": er20}
-    if er20 < float(mode_cfg["min_er"]) and vr4 < 0.90:
-        return {"decision": "NO_SIGNAL", "reason": f"LOW_EFFICIENCY (ER={er20:.2f}, VR4={vr4:.2f})",
+    if er20 < float(mode_cfg["min_er"]):
+        return {"decision": "NO_SIGNAL",
+                "reason": f"ER_LOW ({er20:.2f} < {mode_cfg['min_er']})",
+                "regime": regime, "score": 0, "zscore": zscore, "er": er20}
+    abs_vwap = abs(vwap_dist_atr)
+    vwap_max = float(mode_cfg["vwap_max_dist_atr"])
+    if abs_vwap > vwap_max:
+        return {"decision": "NO_SIGNAL",
+                "reason": f"VWAP_TOO_FAR ({vwap_dist_atr:+.2f} ATR > {vwap_max})",
                 "regime": regime, "score": 0, "zscore": zscore, "er": er20}
 
     struct = analyze_structure_at_index(primary_df, end_idx)
@@ -1315,160 +1227,136 @@ def evaluate_setup_at_index(
     for direction in ("BUY", "SELL"):
         score = 0
         reasons: List[str] = []
+
+        # F1: Structure (30)
         if direction == "BUY":
-            if tstat >= 2.2 and ema9 > ema21 > ema50 and close_p > ema21:
-                score += 22
-            elif tstat >= 1.5 and ema9 > ema21 and close_p > ema21:
+            if (struct["bos"] == "BULL_BOS" or struct["choch"] == "BULL_CHOCH"):
+                score += 30 if struct["fresh_break"] else 22
+            elif struct["bias"] == "BULL":
+                score += 15
+            elif struct["bias"] == "RANGE":
+                score += 5
+            else:
+                continue  # hard skip on structural conflict
+        else:
+            if (struct["bos"] == "BEAR_BOS" or struct["choch"] == "BEAR_CHOCH"):
+                score += 30 if struct["fresh_break"] else 22
+            elif struct["bias"] == "BEAR":
+                score += 15
+            elif struct["bias"] == "RANGE":
+                score += 5
+            else:
+                continue
+
+        # F2: Trend (25)
+        if direction == "BUY":
+            if ema9 > ema21 > ema50 and tstat >= 2.0 and close_p > ema50:
+                score += 25
+            elif ema9 > ema21 and tstat >= 1.5:
                 score += 15
             elif close_p > ema50 and tstat > 0.5:
                 score += 8
             else:
-                reasons.append(f"DRIFT_NOT_BULL(t={tstat:+.1f})")
+                reasons.append(f"TREND_WEAK(t={tstat:+.1f})")
+                continue
         else:
-            if tstat <= -2.2 and ema9 < ema21 < ema50 and close_p < ema21:
-                score += 22
-            elif tstat <= -1.5 and ema9 < ema21 and close_p < ema21:
+            if ema9 < ema21 < ema50 and tstat <= -2.0 and close_p < ema50:
+                score += 25
+            elif ema9 < ema21 and tstat <= -1.5:
                 score += 15
             elif close_p < ema50 and tstat < -0.5:
                 score += 8
             else:
-                reasons.append(f"DRIFT_NOT_BEAR(t={tstat:+.1f})")
+                reasons.append(f"TREND_WEAK(t={tstat:+.1f})")
+                continue
 
-        if direction == "BUY":
-            if (struct["bos"] == "BULL_BOS" or struct["choch"] == "BULL_CHOCH") and struct["fresh_break"]:
-                score += 20
-            elif struct["bos"] == "BULL_BOS" or struct["choch"] == "BULL_CHOCH":
-                score += 16
-            elif struct["bias"] == "BULL":
-                score += 14
-            elif struct["bias"] == "RANGE":
-                score += 7
-            else:
-                reasons.append("STRUCT_BEAR")
-        else:
-            if (struct["bos"] == "BEAR_BOS" or struct["choch"] == "BEAR_CHOCH") and struct["fresh_break"]:
-                score += 20
-            elif struct["bos"] == "BEAR_BOS" or struct["choch"] == "BEAR_CHOCH":
-                score += 16
-            elif struct["bias"] == "BEAR":
-                score += 14
-            elif struct["bias"] == "RANGE":
-                score += 7
-            else:
-                reasons.append("STRUCT_BULL")
-
-        mtf_conflict = False
-        if direction == "BUY":
-            if context_bias == "BEAR" or macro_bias == "BEAR":
-                mtf_conflict = True
-                reasons.append(f"MTF_CONFLICT(ctx={context_bias},mac={macro_bias})")
-            else:
-                if macro_bias is None:
-                    score += 18 if context_bias == "BULL" else 10
-                else:
-                    score += 10 if context_bias == "BULL" else 6
-                    score += 8 if macro_bias == "BULL" else 4
-        else:
-            if context_bias == "BULL" or macro_bias == "BULL":
-                mtf_conflict = True
-                reasons.append(f"MTF_CONFLICT(ctx={context_bias},mac={macro_bias})")
-            else:
-                if macro_bias is None:
-                    score += 18 if context_bias == "BEAR" else 10
-                else:
-                    score += 10 if context_bias == "BEAR" else 6
-                    score += 8 if macro_bias == "BEAR" else 4
-
-        if er20 >= 0.35:
-            score += 8
-        elif er20 >= 0.24:
+        # F3: VWAP pullback (20) — proximity + rejection candle
+        proximity = float(mode_cfg["vwap_proximity_atr"])
+        if abs_vwap <= proximity:
+            score += 20
+        elif abs_vwap <= proximity * 1.6:
+            score += 12
+        elif abs_vwap <= vwap_max:
             score += 5
-        if vr4 >= 1.05:
-            score += 6
-        elif vr4 >= 0.90:
-            score += 3
-
-        vwap_stretched = False
-        vwap_cap = float(mode_cfg["vwap_atr_cap"])
-        if direction == "BUY":
-            if vwap_dist_atr > vwap_cap:
-                vwap_stretched = True
-                reasons.append(f"STRETCHED_ABOVE_VWAP({vwap_dist_atr:+.2f}ATR)")
-            elif -0.40 <= vwap_dist_atr <= 1.35:
-                score += 5
-            if plus_di > minus_di and 44.0 <= rsi <= 72.0:
-                score += 5
-            elif plus_di > minus_di and 38.0 <= rsi <= 78.0:
-                score += 3
-            else:
-                reasons.append(f"MOM_WEAK(RSI={rsi:.1f})")
-            if close_p > open_p and body_ratio >= 0.34:
-                score += 4
         else:
-            if vwap_dist_atr < -vwap_cap:
-                vwap_stretched = True
-                reasons.append(f"STRETCHED_BELOW_VWAP({vwap_dist_atr:+.2f}ATR)")
-            elif -1.35 <= vwap_dist_atr <= 0.40:
-                score += 5
-            if minus_di > plus_di and 28.0 <= rsi <= 56.0:
-                score += 5
-            elif minus_di > plus_di and 20.0 <= rsi <= 62.0:
-                score += 3
-            else:
-                reasons.append(f"MOM_WEAK(RSI={rsi:.1f})")
-            if close_p < open_p and body_ratio >= 0.34:
-                score += 4
+            continue
 
-        z_cap = float(mode_cfg["zscore_entry_cap"])
-        z_overextended = False
+        # Side check: BUY near VWAP means price at/below VWAP, SELL at/above
+        if direction == "BUY" and vwap_dist_atr > proximity:
+            continue
+        if direction == "SELL" and vwap_dist_atr < -proximity:
+            continue
+
+        # Rejection candle confirmation
         if direction == "BUY":
-            if -0.55 <= zscore <= 1.75:
-                score += 7
-            elif zscore > z_cap:
-                z_overextended = True
-                reasons.append(f"ZSCORE_OVEREXTENDED({zscore:+.2f})")
+            if close_p <= open_p and (lower_wick / max(candle_range, EPS)) < 0.35:
+                reasons.append("NO_BULL_REJECTION")
+                continue
         else:
-            if -1.75 <= zscore <= 0.55:
-                score += 7
-            elif zscore < -z_cap:
-                z_overextended = True
-                reasons.append(f"ZSCORE_OVEREXTENDED({zscore:+.2f})")
+            if close_p >= open_p and (upper_wick / max(candle_range, EPS)) < 0.35:
+                reasons.append("NO_BEAR_REJECTION")
+                continue
 
-        if vol_z >= 0.25:
+        # F4: EURUSD macro (15)
+        if direction == "BUY":
+            if eurusd_bias == "BULL":
+                score += 15
+            elif eurusd_bias == "RANGE":
+                score += 8
+            else:
+                reasons.append(f"MACRO_CONFLICT(EURUSD={eurusd_bias})")
+                continue
+        else:
+            if eurusd_bias == "BEAR":
+                score += 15
+            elif eurusd_bias == "RANGE":
+                score += 8
+            else:
+                reasons.append(f"MACRO_CONFLICT(EURUSD={eurusd_bias})")
+                continue
+
+        # F5: Context TF (10)
+        if direction == "BUY":
+            if context_bias == "BEAR":
+                reasons.append(f"CTX_CONFLICT({context_bias})")
+                continue
+            score += 10 if context_bias == "BULL" else 5
+        else:
+            if context_bias == "BULL":
+                reasons.append(f"CTX_CONFLICT({context_bias})")
+                continue
+            score += 10 if context_bias == "BEAR" else 5
+
+        # Volume bonus (+5)
+        if vol_z >= 0.3:
             score += 5
-        elif vol_z >= -0.35:
-            score += 3
+        elif vol_z >= 0.0:
+            score += 2
 
-        wick_pts, wick_tag = evaluate_wick_fakeout(primary_df, end_idx, struct, direction)
-        score = max(0, min(100, score + wick_pts))
-
-        eval_obj = {
-            "direction": direction, "score": int(score),
-            "mtf_conflict": mtf_conflict, "z_overextended": z_overextended,
-            "vwap_stretched": vwap_stretched, "wick_tag": wick_tag, "reasons": reasons,
-        }
+        score = min(100, score)
+        eval_obj = {"direction": direction, "score": int(score),
+                    "reasons": reasons, "wick_tag": "CONFLUENCE_OK"}
         if best_eval is None or eval_obj["score"] > best_eval["score"]:
             best_eval = eval_obj
 
-    assert best_eval is not None
+    if best_eval is None:
+        return {"decision": "NO_SIGNAL",
+                "reason": "NO_DIRECTIONAL_CONFLUENCE",
+                "regime": regime, "score": 0, "zscore": zscore, "er": er20}
+
     direction = best_eval["direction"]
     score = best_eval["score"]
 
-    if best_eval["mtf_conflict"] or best_eval["z_overextended"] or best_eval["vwap_stretched"]:
-        return {"decision": "NO_SIGNAL", "reason": "; ".join(best_eval["reasons"]),
-                "regime": regime, "score": score, "zscore": zscore, "er": er20}
     if score < min_score:
-        return {
-            "decision": "NO_SIGNAL",
-            "reason": f"SCORE_BELOW_THRESHOLD ({score} < {min_score}; "
-                      f"{', '.join(best_eval['reasons']) or 'CONFLUENCE_LOW'})",
-            "regime": regime, "score": score, "zscore": zscore, "er": er20,
-        }
+        return {"decision": "NO_SIGNAL",
+                "reason": f"SCORE_BELOW_THRESHOLD ({score} < {min_score})",
+                "regime": regime, "score": score, "zscore": zscore, "er": er20}
 
+    # --- PRICE LEVELS ---
     digits = int(sym_cfg["digits"])
     tick_size = float(sym_cfg["tick_size"])
     default_spread = float(sym_cfg["spread_points"]) * tick_size
-    spread_price = max(default_spread, live_spread_override) if live_spread_override else default_spread
+    spread_price = default_spread
     slippage_price = float(sym_cfg["slippage_points"]) * tick_size
     min_stop_dist = max(float(sym_cfg["min_stop_ticks"]) * tick_size, spread_price * 2.5)
 
@@ -1477,17 +1365,16 @@ def evaluate_setup_at_index(
     entry = round_to_tick(close_p, tick_size, digits)
 
     if direction == "BUY":
-        struct_dist = (entry - float(struct["last_swing_low"])) + (0.25 * atr)
+        struct_dist = (entry - float(struct["last_swing_low"])) + (0.20 * atr)
     else:
-        struct_dist = (float(struct["last_swing_high"]) - entry) + (0.25 * atr)
+        struct_dist = (float(struct["last_swing_high"]) - entry) + (0.20 * atr)
 
     if struct_dist > max_sl_dist * 1.15:
         return {"decision": "NO_SIGNAL",
-                "reason": f"STRUCTURAL_SL_TOO_WIDE ({format_price(struct_dist, digits)} > "
-                          f"{format_price(max_sl_dist, digits)})",
+                "reason": f"STRUCTURAL_SL_TOO_WIDE",
                 "regime": regime, "score": score, "zscore": zscore, "er": er20}
 
-    if 0.90 * base_sl_dist <= struct_dist <= max_sl_dist:
+    if 0.85 * base_sl_dist <= struct_dist <= max_sl_dist:
         raw_sl_dist = max(base_sl_dist, struct_dist)
     else:
         raw_sl_dist = (
@@ -1497,14 +1384,11 @@ def evaluate_setup_at_index(
 
     if spread_price / max(raw_sl_dist, EPS) > float(sym_cfg["max_spread_to_sl_ratio"]):
         return {"decision": "NO_SIGNAL",
-                "reason": f"SPREAD_TO_SL_TOO_HIGH ({format_price(spread_price, digits)}/"
-                          f"{format_price(raw_sl_dist, digits)})",
+                "reason": f"SPREAD_TO_SL_TOO_HIGH",
                 "regime": regime, "score": score, "zscore": zscore, "er": er20}
 
-    zone_half = min(
-        atr * float(mode_cfg["entry_zone_atr_mult"]),
-        entry * float(mode_cfg["entry_zone_max_pct"]),
-    )
+    zone_half = min(atr * float(mode_cfg["entry_zone_atr_mult"]),
+                    entry * float(mode_cfg["entry_zone_max_pct"]))
     zone_half = max(zone_half, tick_size * 10.0)
     entry_min = round_to_tick(entry - zone_half, tick_size, digits)
     entry_max = round_to_tick(entry + zone_half, tick_size, digits)
@@ -1529,15 +1413,14 @@ def evaluate_setup_at_index(
 
     lot, risk_usd, risk_pct_actual, margin_usd, ok_risk, risk_reason = calculate_lot_and_risk(
         entry, sl, sym_cfg, GLOBAL_CONFIG["account_balance_usd"],
-        GLOBAL_CONFIG["risk_per_trade_pct"],
-    )
+        GLOBAL_CONFIG["risk_per_trade_pct"])
     if not ok_risk:
         return {"decision": "NO_SIGNAL", "reason": risk_reason,
                 "regime": regime, "score": score, "zscore": zscore, "er": er20}
 
     tp_weights = compute_discrete_tp_weights(lot, mode_cfg["tp_weights"])
     return {
-        "decision": direction, "reason": f"VALID_SETUP ({best_eval['wick_tag']})",
+        "decision": direction, "reason": f"VALID_SETUP",
         "direction": direction, "entry": entry, "entry_min": entry_min,
         "entry_max": entry_max, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
         "lot": lot, "tp_weights": tp_weights, "risk_usd": risk_usd,
@@ -1546,7 +1429,8 @@ def evaluate_setup_at_index(
         "vr4": round(vr4, 2), "tstat": round(tstat, 2),
         "spread_price": round(spread_price, digits),
         "slippage_price": round(slippage_price, digits),
-        "wick_tag": best_eval["wick_tag"],
+        "wick_tag": "CONFLUENCE_OK",
+        "eurusd_bias": eurusd_bias,
     }
 
 
@@ -1555,7 +1439,7 @@ def evaluate_setup_at_index(
 # ==============================================================================
 
 def simulate_backtest(
-    primary_df: pd.DataFrame, context_df: pd.DataFrame, macro_df: Optional[pd.DataFrame],
+    primary_df: pd.DataFrame, context_df: pd.DataFrame, eurusd_df: Optional[pd.DataFrame],
     start_idx: int, end_idx: int, sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
     sl_mult: float, tp1_rr: float, min_score: int,
 ) -> Dict[str, Any]:
@@ -1563,14 +1447,11 @@ def simulate_backtest(
     spread_price = float(sym_cfg["spread_points"]) * tick_size
     slippage_price = float(sym_cfg["slippage_points"]) * tick_size
     cost_half = (spread_price * 0.5) + slippage_price
-    p_tf, c_tf, m_tf = mode_cfg["primary_tf"], mode_cfg["context_tf"], mode_cfg["macro_tf"]
+    p_tf, c_tf = mode_cfg["primary_tf"], mode_cfg["context_tf"]
     market_type, mode_label = sym_cfg["market_type"], mode_cfg["label"]
 
     ctx_ts_ns = context_df["timestamp"].astype("int64").to_numpy()
-    mac_ts_ns = (
-        macro_df["timestamp"].astype("int64").to_numpy()
-        if (macro_df is not None and m_tf is not None) else None
-    )
+    eur_ts_ns = eurusd_df["timestamp"].astype("int64").to_numpy() if eurusd_df is not None else None
 
     equity, equity_curve, trade_r_list = 1.0, [1.0], []
     peak, max_dd = 1.0, 0.0
@@ -1582,23 +1463,22 @@ def simulate_backtest(
         if not is_scalp_session_liquid(market_type, mode_label, bar_ts.to_pydatetime()):
             i += 1
             continue
+
         ctx_pos = get_closed_context_pos(ctx_ts_ns, bar_ts, p_tf, c_tf)
         if ctx_pos < 30:
             i += 1
             continue
         ctx_bias = classify_row_bias(context_df.iloc[ctx_pos])
-        mac_bias: Optional[str] = None
-        if mac_ts_ns is not None and macro_df is not None and m_tf is not None:
-            mac_pos = get_closed_context_pos(mac_ts_ns, bar_ts, p_tf, m_tf)
-            if mac_pos < 30:
-                i += 1
-                continue
-            mac_bias = classify_row_bias(macro_df.iloc[mac_pos])
+
+        eurusd_bias = "RANGE"
+        if eurusd_df is not None and eur_ts_ns is not None:
+            eur_idx = int(np.searchsorted(eur_ts_ns, bar_ts.value, side="right")) - 1
+            if eur_idx >= 30:
+                eurusd_bias = classify_row_bias(eurusd_df.iloc[eur_idx])
 
         sig = evaluate_setup_at_index(
-            primary_df, i, ctx_bias, mac_bias, sym_cfg, mode_cfg,
-            sl_mult_override=sl_mult, tp1_rr_override=tp1_rr,
-            min_score_override=min_score,
+            primary_df, i, ctx_bias, eurusd_bias, sym_cfg, mode_cfg,
+            sl_mult_override=sl_mult, tp1_rr_override=tp1_rr, min_score_override=min_score,
         )
         if sig["decision"] == "NO_SIGNAL":
             i += 1
@@ -1631,11 +1511,10 @@ def simulate_backtest(
         )
 
         for j in range(i + 1, min(end_idx, i + max_hold_bars + 1)):
-            h, l, c = (
-                float(primary_df["high"].iloc[j]),
-                float(primary_df["low"].iloc[j]),
-                float(primary_df["close"].iloc[j]),
-            )
+            h, l, c = (float(primary_df["high"].iloc[j]),
+                       float(primary_df["low"].iloc[j]),
+                       float(primary_df["close"].iloc[j]))
+
             if is_single_lot:
                 if direction == "BUY":
                     if l <= active_sl:
@@ -1766,29 +1645,24 @@ def simulate_backtest(
 
 def optimize_and_validate(
     symbol: str, mode: str, primary_df: pd.DataFrame,
-    context_df: pd.DataFrame, macro_df: Optional[pd.DataFrame],
+    context_df: pd.DataFrame, eurusd_df: Optional[pd.DataFrame],
     sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any], auditor: ForensicAuditor,
 ) -> Dict[str, Any]:
     max_bars = int(GLOBAL_CONFIG["max_bt_bars"])
-    bt_primary = (
-        primary_df.tail(max_bars).reset_index(drop=True)
-        if len(primary_df) > max_bars else primary_df
-    )
+    bt_primary = (primary_df.tail(max_bars).reset_index(drop=True)
+                  if len(primary_df) > max_bars else primary_df)
     n = len(bt_primary)
     split_idx = max(100, int(n * GLOBAL_CONFIG["is_split_ratio"]))
     split_idx = min(split_idx, n - 40)
     oos_mid_idx = split_idx + max(20, (n - split_idx) // 2)
 
-    default_params = {
-        "sl_mult": float(mode_cfg["sl_atr_mult"]),
-        "tp1_rr": float(mode_cfg["tp_rr"][0]),
-        "min_score": int(mode_cfg["min_score"]),
-    }
+    default_params = {"sl_mult": float(mode_cfg["sl_atr_mult"]),
+                      "tp1_rr": float(mode_cfg["tp_rr"][0]),
+                      "min_score": int(mode_cfg["min_score"])}
     best_params = dict(default_params)
     best_is_res = simulate_backtest(
-        bt_primary, context_df, macro_df, 60, split_idx, sym_cfg, mode_cfg,
-        best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"],
-    )
+        bt_primary, context_df, eurusd_df, 60, split_idx, sym_cfg, mode_cfg,
+        best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"])
 
     if GLOBAL_CONFIG["enable_grid_search"]:
         grid_records = []
@@ -1796,32 +1670,27 @@ def optimize_and_validate(
             for i_tp, tp1_r in enumerate(mode_cfg["grid_tp1_rrs"]):
                 for i_sc, sc_min in enumerate(mode_cfg["grid_min_scores"]):
                     res = simulate_backtest(
-                        bt_primary, context_df, macro_df, 60, split_idx,
-                        sym_cfg, mode_cfg, float(sl_m), float(tp1_r), int(sc_min),
-                    )
+                        bt_primary, context_df, eurusd_df, 60, split_idx,
+                        sym_cfg, mode_cfg, float(sl_m), float(tp1_r), int(sc_min))
                     min_tr = int(GLOBAL_CONFIG["min_is_trades"])
-                    sample_penalty = (
-                        0.0 if res["trades"] >= min_tr else (min_tr - res["trades"]) * 4.5
-                    )
-                    dd_penalty = res["max_drawdown_pct"] * 1.65
-                    pf_capped = min(res["profit_factor"], 3.2)
+                    sample_penalty = (0.0 if res["trades"] >= min_tr
+                                      else (min_tr - res["trades"]) * 5.0)
+                    dd_penalty = res["max_drawdown_pct"] * 1.80
+                    pf_capped = min(res["profit_factor"], 3.5)
                     raw_obj = (
-                        (res["expectancy_r"] * 22.0) + (res["t_stat_r"] * 3.2)
-                        + (pf_capped * 7.0) + (res["net_return_pct"] * 0.28)
+                        (res["expectancy_r"] * 25.0) + (res["t_stat_r"] * 3.5)
+                        + (pf_capped * 8.0) + (res["net_return_pct"] * 0.30)
                         - dd_penalty - sample_penalty
                     )
                     grid_records.append((
                         (i_sl, i_tp, i_sc),
                         {"sl_mult": float(sl_m), "tp1_rr": float(tp1_r), "min_score": int(sc_min)},
-                        res, raw_obj,
-                    ))
+                        res, raw_obj))
         obj_map = {k: obj for k, _, _, obj in grid_records}
         best_plateau_obj = -1e9
         for (i_sl, i_tp, i_sc), params, res, raw_obj in grid_records:
-            nbrs = [
-                obj_map[(a, b, c)] for (a, b, c) in obj_map
-                if abs(a - i_sl) + abs(b - i_tp) + abs(c - i_sc) == 1
-            ]
+            nbrs = [obj_map[(a, b, c)] for (a, b, c) in obj_map
+                    if abs(a - i_sl) + abs(b - i_tp) + abs(c - i_sc) == 1]
             nbr_mean = float(np.mean(nbrs)) if nbrs else raw_obj
             plateau_obj = 0.70 * raw_obj + 0.30 * nbr_mean
             if plateau_obj > best_plateau_obj:
@@ -1829,23 +1698,18 @@ def optimize_and_validate(
                 best_is_res = res
                 best_params = params
 
-    oos_res = simulate_backtest(
-        bt_primary, context_df, macro_df, split_idx, n, sym_cfg, mode_cfg,
-        best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"],
-    )
-    oos_f1 = simulate_backtest(
-        bt_primary, context_df, macro_df, split_idx, oos_mid_idx, sym_cfg, mode_cfg,
-        best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"],
-    )
-    oos_f2 = simulate_backtest(
-        bt_primary, context_df, macro_df, oos_mid_idx, n, sym_cfg, mode_cfg,
-        best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"],
-    )
+    oos_res = simulate_backtest(bt_primary, context_df, eurusd_df, split_idx, n,
+                                 sym_cfg, mode_cfg, best_params["sl_mult"],
+                                 best_params["tp1_rr"], best_params["min_score"])
+    oos_f1 = simulate_backtest(bt_primary, context_df, eurusd_df, split_idx, oos_mid_idx,
+                                sym_cfg, mode_cfg, best_params["sl_mult"],
+                                best_params["tp1_rr"], best_params["min_score"])
+    oos_f2 = simulate_backtest(bt_primary, context_df, eurusd_df, oos_mid_idx, n,
+                                sym_cfg, mode_cfg, best_params["sl_mult"],
+                                best_params["tp1_rr"], best_params["min_score"])
 
-    min_oos_tr = int(
-        GLOBAL_CONFIG["min_oos_trades_scalp"]
-        if mode == "SCALP" else GLOBAL_CONFIG["min_oos_trades_swing"]
-    )
+    min_oos_tr = int(GLOBAL_CONFIG["min_oos_trades_scalp"]
+                     if mode == "SCALP" else GLOBAL_CONFIG["min_oos_trades_swing"])
     min_fold_tr = int(GLOBAL_CONFIG["min_fold_trades_for_gate"])
     max_neg_r = float(GLOBAL_CONFIG["max_fold_negative_r"])
 
@@ -1857,7 +1721,7 @@ def optimize_and_validate(
         if tr < min_fold_tr:
             return True, f"SKIP(TR={tr}<{min_fold_tr})"
         if e_r <= max_neg_r:
-            return False, f"COLLAPSE(E={e_r:+.2f}R<={max_neg_r:+.2f}R,TR={tr})"
+            return False, f"COLLAPSE(E={e_r:+.2f}R)"
         return True, "OK"
 
     f1_ok, f1_tag = _fold_ok(oos_f1)
@@ -1878,22 +1742,13 @@ def optimize_and_validate(
     if not is_tr_ok:
         failures.append(f"IS_TRADES_LOW({best_is_res['trades']}<{min_is_tr})")
     if not is_pf_ok:
-        failures.append(
-            f"IS_PF_LOW({best_is_res['profit_factor']:.2f}"
-            f"<{GLOBAL_CONFIG['min_is_profit_factor']:.2f})"
-        )
+        failures.append(f"IS_PF_LOW({best_is_res['profit_factor']:.2f}<{GLOBAL_CONFIG['min_is_profit_factor']:.2f})")
     if not oos_tr_ok:
         failures.append(f"OOS_TRADES_LOW({oos_res['trades']}<{min_oos_tr})")
     if not oos_pf_ok:
-        failures.append(
-            f"OOS_PF_LOW({oos_res['profit_factor']:.2f}"
-            f"<{GLOBAL_CONFIG['min_oos_profit_factor']:.2f})"
-        )
+        failures.append(f"OOS_PF_LOW({oos_res['profit_factor']:.2f}<{GLOBAL_CONFIG['min_oos_profit_factor']:.2f})")
     if not oos_e_ok:
-        failures.append(
-            f"OOS_E_LOW({oos_res['expectancy_r']:+.3f}"
-            f"<{GLOBAL_CONFIG['min_oos_expectancy_r']:+.2f})"
-        )
+        failures.append(f"OOS_E_LOW({oos_res['expectancy_r']:+.3f}<{GLOBAL_CONFIG['min_oos_expectancy_r']:+.2f})")
     if not f1_ok:
         failures.append(f"FOLD1_FAIL({f1_tag})")
     if not f2_ok:
@@ -1902,23 +1757,19 @@ def optimize_and_validate(
     gate_reason = "PASS" if not failures else " | ".join(failures)
     audit_status = "VALIDATED_OOS" if is_healthy else "OOS_EDGE_UNPROVEN"
 
-    auditor.log(
-        "BACKTEST_VALIDATION", symbol, mode, mode_cfg["primary_tf"], audit_status,
-        f"IS={best_is_res['trades']}t(PF:{best_is_res['profit_factor']:.2f}) | "
-        f"OOS={oos_res['trades']}t(PF:{oos_res['profit_factor']:.2f}, "
-        f"E:{oos_res['expectancy_r']:+.3f}R) | "
-        f"F1({oos_f1['trades']}t):{oos_f1['expectancy_r']:+.2f}R[{f1_tag}] "
-        f"F2({oos_f2['trades']}t):{oos_f2['expectancy_r']:+.2f}R[{f2_tag}] | "
-        f"gate={'PASS' if is_healthy else gate_reason}",
-        {
-            "best_params": best_params,
-            "in_sample": {k: v for k, v in best_is_res.items() if k != "equity_curve"},
-            "out_of_sample": {k: v for k, v in oos_res.items() if k != "equity_curve"},
-            "oos_fold_1": {k: v for k, v in oos_f1.items() if k != "equity_curve"},
-            "oos_fold_2": {k: v for k, v in oos_f2.items() if k != "equity_curve"},
-            "gate_reason": gate_reason,
-        },
-    )
+    auditor.log("BACKTEST_VALIDATION", symbol, mode, mode_cfg["primary_tf"], audit_status,
+                f"IS={best_is_res['trades']}t(PF:{best_is_res['profit_factor']:.2f}) | "
+                f"OOS={oos_res['trades']}t(PF:{oos_res['profit_factor']:.2f}, "
+                f"E:{oos_res['expectancy_r']:+.3f}R) | "
+                f"F1({oos_f1['trades']}t):{oos_f1['expectancy_r']:+.2f}R[{f1_tag}] "
+                f"F2({oos_f2['trades']}t):{oos_f2['expectancy_r']:+.2f}R[{f2_tag}] | "
+                f"gate={'PASS' if is_healthy else gate_reason}",
+                {"best_params": best_params,
+                 "in_sample": {k: v for k, v in best_is_res.items() if k != "equity_curve"},
+                 "out_of_sample": {k: v for k, v in oos_res.items() if k != "equity_curve"},
+                 "oos_fold_1": {k: v for k, v in oos_f1.items() if k != "equity_curve"},
+                 "oos_fold_2": {k: v for k, v in oos_f2.items() if k != "equity_curve"},
+                 "gate_reason": gate_reason})
 
     is_oos_divergent = (
         best_is_res["profit_factor"] < float(GLOBAL_CONFIG["is_oos_divergence_pf_low"])
@@ -1929,24 +1780,18 @@ def optimize_and_validate(
         and oos_res["profit_factor"] < float(GLOBAL_CONFIG["is_oos_divergence_pf_low"])
     )
     if is_oos_divergent:
-        auditor.log(
-            "REGIME_CHECK", symbol, mode, mode_cfg["primary_tf"], "WARN_DIVERGENCE",
-            f"IS/OOS divergence: IS PF={best_is_res['profit_factor']:.2f} vs "
-            f"OOS PF={oos_res['profit_factor']:.2f}",
-            {
-                "is_pf": best_is_res["profit_factor"],
-                "oos_pf": oos_res["profit_factor"],
-                "is_trades": best_is_res["trades"],
-                "oos_trades": oos_res["trades"],
-            },
-        )
+        auditor.log("REGIME_CHECK", symbol, mode, mode_cfg["primary_tf"], "WARN_DIVERGENCE",
+                    f"IS/OOS divergence: IS PF={best_is_res['profit_factor']:.2f} vs "
+                    f"OOS PF={oos_res['profit_factor']:.2f}",
+                    {"is_pf": best_is_res["profit_factor"],
+                     "oos_pf": oos_res["profit_factor"],
+                     "is_trades": best_is_res["trades"],
+                     "oos_trades": oos_res["trades"]})
 
-    return {
-        "symbol": symbol, "mode": mode, "best_params": best_params,
-        "is": best_is_res, "oos": oos_res, "oos_f1": oos_f1, "oos_f2": oos_f2,
-        "oos_healthy": is_healthy, "gate_reason": gate_reason,
-        "is_oos_divergent": is_oos_divergent,
-    }
+    return {"symbol": symbol, "mode": mode, "best_params": best_params,
+            "is": best_is_res, "oos": oos_res, "oos_f1": oos_f1, "oos_f2": oos_f2,
+            "oos_healthy": is_healthy, "gate_reason": gate_reason,
+            "is_oos_divergent": is_oos_divergent}
 
 
 def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> None:
@@ -1980,11 +1825,9 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
         ax.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
         oos, in_s = item["oos"], item["is"]
         gate_lbl = "PASS" if item["oos_healthy"] else "BLOCK"
-        title = (
-            f"{item['symbol']} | {item['mode']} [{gate_lbl}] — "
-            f"IS PF:{in_s['profit_factor']:.2f} ({in_s['trades']}t) | "
-            f"OOS PF:{oos['profit_factor']:.2f} E:{oos['expectancy_r']:+.2f}R ({oos['trades']}t)"
-        )
+        title = (f"{item['symbol']} | {item['mode']} [{gate_lbl}] — "
+                 f"IS PF:{in_s['profit_factor']:.2f} ({in_s['trades']}t) | "
+                 f"OOS PF:{oos['profit_factor']:.2f} E:{oos['expectancy_r']:+.2f}R ({oos['trades']}t)")
         ax.set_title(title, color="#f0f6fc", fontsize=8.8, fontweight="bold", pad=8)
         ax.set_xlabel("Closed Trades", color="#8b949e", fontsize=8)
         ax.set_ylabel("Equity (Base 1.0)", color="#8b949e", fontsize=8)
@@ -1993,10 +1836,9 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
                   edgecolor="#30363d", labelcolor="#c9d1d9")
 
     fig.suptitle(
-        f"XAUUSD Walk-Forward (Non-Leaking MTF + Killzone + Cent Lot) | "
+        f"XAUUSD V5.0 Walk-Forward (EURUSD macro + VWAP pullback + tight TP) | "
         f"{utc_now().strftime('%Y-%m-%d %H:%M UTC')}",
-        color="#f0f6fc", fontsize=11, fontweight="bold", y=0.99,
-    )
+        color="#f0f6fc", fontsize=11, fontweight="bold", y=0.99)
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     out_parent = Path(chart_path).parent
     if str(out_parent) not in ("", "."):
@@ -2006,17 +1848,16 @@ def render_backtest_chart(bt_results: List[Dict[str, Any]], chart_path: str) -> 
 
 
 # ==============================================================================
-# 9. TELEGRAM & NOTIFIKASI
+# 9. TELEGRAM
 # ==============================================================================
 
 def _esc(val: Any) -> str:
     return html.escape(str(val), quote=False)
 
 
-def _telegram_request(
-    method: str, payload: Optional[Dict[str, Any]] = None,
-    files: Optional[Dict[str, Any]] = None, timeout: float = 12.0,
-) -> Optional[Dict[str, Any]]:
+def _telegram_request(method: str, payload: Optional[Dict[str, Any]] = None,
+                       files: Optional[Dict[str, Any]] = None,
+                       timeout: float = 12.0) -> Optional[Dict[str, Any]]:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         logger.warning("TELEGRAM_BOT_TOKEN tidak diset; pengiriman Telegram dilewati.")
@@ -2059,24 +1900,9 @@ def send_telegram_message(text: str, chat_id: Optional[str] = None) -> bool:
     if not target_chat:
         logger.warning("TELEGRAM_CHAT_ID tidak diset; pesan tidak dikirim.")
         return False
-    res = _telegram_request(
-        "sendMessage",
-        {"chat_id": target_chat, "text": text, "parse_mode": "HTML",
-         "disable_web_page_preview": True},
-    )
-    return res is not None
-
-
-def send_telegram_photo(photo_path: str, caption: str) -> bool:
-    target_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not target_chat or not Path(photo_path).exists():
-        return False
-    with open(photo_path, "rb") as fh:
-        res = _telegram_request(
-            "sendPhoto",
-            payload={"chat_id": target_chat, "caption": caption[:1000], "parse_mode": "HTML"},
-            files={"photo": fh}, timeout=20.0,
-        )
+    res = _telegram_request("sendMessage",
+                             {"chat_id": target_chat, "text": text, "parse_mode": "HTML",
+                              "disable_web_page_preview": True})
     return res is not None
 
 
@@ -2084,11 +1910,8 @@ def send_discord_message(text: str) -> None:
     webhook_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url:
         return
-    clean_text = (
-        html.unescape(text)
-        .replace("<b>", "**").replace("</b>", "**")
-        .replace("<code>", "`").replace("</code>", "`")
-    )
+    clean_text = (html.unescape(text).replace("<b>", "**").replace("</b>", "**")
+                  .replace("<code>", "`").replace("</code>", "`"))
     backoff = 1.0
     for _ in range(3):
         try:
@@ -2115,33 +1938,27 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
     tp2_str = format_price(sig["tp2"], digits)
     tp3_str = format_price(sig["tp3"], digits)
     risk_dist = abs(float(sig["entry"]) - float(sig["sl"]))
-    one_r_price = (
-        (float(sig["entry"]) + risk_dist) if sig["direction"] == "BUY"
-        else (float(sig["entry"]) - risk_dist)
-    )
+    one_r_price = (float(sig["entry"]) + risk_dist) if sig["direction"] == "BUY" else (float(sig["entry"]) - risk_dist)
     one_r_str = format_price(one_r_price, digits)
     acct_type = GLOBAL_CONFIG["account_type"]
     balance = float(GLOBAL_CONFIG["account_balance_usd"])
     lot_val = float(sig["lot"])
     score = int(sig["score"])
-    confidence_icon = "🟢" if score >= 82 else ("🟡" if score >= 74 else "🟠")
+    eurusd_bias = sig.get("eurusd_bias", "RANGE")
+    confidence_icon = "🔥" if score >= 92 else ("🟢" if score >= 85 else ("🟡" if score >= 80 else "🟠"))
 
     if lot_val <= 0.015:
-        exec_plan = (
-            "🎯 <b>EKSEKUSI 0.01 LOT (SINGLE-SHOT)</b>\n"
-            f"  • CLOSE 100% di <b>TP2</b> ({tp2_str})\n"
-            f"  • Trail: +1.00R @ {one_r_str} → SL ke -0.25R\n"
-            f"  • Trail: TP1 @ {tp1_str} → SL ke BE ({e_str})\n"
-            f"  • TP3 ({tp3_str}) = target continuation (info)"
-        )
+        exec_plan = ("🎯 <b>EKSEKUSI 0.01 LOT (SINGLE-SHOT)</b>\n"
+                     f"  • CLOSE 100% di <b>TP2</b> ({tp2_str})\n"
+                     f"  • Trail: +1.00R @ {one_r_str} → SL ke -0.25R\n"
+                     f"  • Trail: TP1 @ {tp1_str} → SL ke BE ({e_str})\n"
+                     f"  • TP3 ({tp3_str}) = target continuation (info)")
     else:
         w1, w2, w3 = sig["tp_weights"]
-        exec_plan = (
-            f"🎯 <b>EKSEKUSI {lot_val:.2f} LOT (SPLIT-TP)</b>\n"
-            f"  • TP1: {tp1_str} → close {w1*100:.0f}% | SL → BE\n"
-            f"  • TP2: {tp2_str} → close {w2*100:.0f}% | SL → TP1\n"
-            f"  • TP3: {tp3_str} → close {w3*100:.0f}% (runner)"
-        )
+        exec_plan = (f"🎯 <b>EKSEKUSI {lot_val:.2f} LOT (SPLIT-TP)</b>\n"
+                     f"  • TP1: {tp1_str} → close {w1*100:.0f}% | SL → BE\n"
+                     f"  • TP2: {tp2_str} → close {w2*100:.0f}% | SL → TP1\n"
+                     f"  • TP3: {tp3_str} → close {w3*100:.0f}% (runner)")
 
     return (
         f"🚨 <b>SIGNAL {_esc(sig['symbol'])}</b> | {_esc(sig['mode'])} | "
@@ -2150,24 +1967,20 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
         f"⏰ {now_hhmm}\n"
         f"💵 Akun: {acct_type} (${balance:.2f})\n"
         f"📊 Score: {score}/100 | Regime: {_esc(sig['regime'])}\n"
-        f"📈 OOS PF: {float(sig['oos_pf']):.2f} | "
-        f"Z:{float(sig['zscore']):+.2f} | ER:{float(sig['er']):.2f} | "
-        f"t:{float(sig['tstat']):+.2f}\n"
-        f"\n"
+        f"🌐 EURUSD: <b>{eurusd_bias}</b> | OOS PF: {float(sig['oos_pf']):.2f}\n"
+        f"📈 ER: {float(sig['er']):.2f} | t: {float(sig['tstat']):+.2f} | "
+        f"Z: {float(sig['zscore']):+.2f}\n\n"
         f"💹 <b>ENTRY ZONE</b>: {emin_str} — {emax_str}\n"
         f"🎯 <b>ENTRY FILL</b>: {e_str}\n"
         f"🛡️ <b>SL</b>: {sl_str} (Risk: ${float(sig['risk_usd']):.2f} / "
         f"{float(sig['risk_pct']):.2f}%)\n"
-        f"🎯 <b>TP1</b>: {tp1_str}\n"
+        f"🎯 <b>TP1</b>: {tp1_str} ({float(sig['tp1']):.2f})\n"
         f"🎯 <b>TP2</b>: {tp2_str}\n"
-        f"🎯 <b>TP3</b>: {tp3_str}\n"
-        f"\n"
-        f"{exec_plan}\n"
-        f"\n"
+        f"🎯 <b>TP3</b>: {tp3_str}\n\n"
+        f"{exec_plan}\n\n"
         f"📦 Lot: <b>{lot_val:.2f}</b> | Margin est: ${float(sig['margin_usd']):.2f}\n"
         f"📉 Spread: {format_price(float(sig['spread_price']), digits)} | "
-        f"Slip: {format_price(float(sig['slippage_price']), digits)}\n"
-        f"🏷 <i>{_esc(sig.get('wick_tag', '—'))}</i>"
+        f"Slip: {format_price(float(sig['slippage_price']), digits)}"
     )
 
 
@@ -2178,18 +1991,14 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
 def _fetch_recent_audit(db: SignalDatabase, limit: int = 12) -> List[sqlite3.Row]:
     return db.conn.execute(
         "SELECT timestamp_utc, category, symbol, mode, timeframe, status, reason "
-        "FROM audit_logs ORDER BY id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
+        "FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
 
 def _fetch_audit_stats_today(db: SignalDatabase) -> Dict[str, int]:
     today = utc_now().strftime("%Y-%m-%d")
     rows = db.conn.execute(
         "SELECT status, COUNT(*) AS cnt FROM audit_logs "
-        "WHERE timestamp_utc LIKE ? GROUP BY status",
-        (f"{today}%",),
-    ).fetchall()
+        "WHERE timestamp_utc LIKE ? GROUP BY status", (f"{today}%",)).fetchall()
     return {str(r["status"]): int(r["cnt"]) for r in rows}
 
 
@@ -2198,20 +2007,21 @@ def format_check_report(db: SignalDatabase) -> str:
     lines: List[str] = []
     lines.append(f"📊 <b>BOT STATUS</b> | {now.strftime('%Y-%m-%d %H:%M UTC')}")
     lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
-    lines.append(
-        f"💵 Balance: <b>${GLOBAL_CONFIG['account_balance_usd']:.2f}</b> "
-        f"({GLOBAL_CONFIG['account_type']})"
-    )
-    lines.append(
-        f"📊 Risk/trade: {GLOBAL_CONFIG['risk_per_trade_pct']:.2f}% | "
-        f"Hard-cap: {GLOBAL_CONFIG['max_actual_risk_pct']:.2f}%"
-    )
-    signals_today = db.count_signals_today_utc()
-    lines.append(
-        f"📈 Sinyal hari ini: <b>{signals_today}/"
-        f"{GLOBAL_CONFIG['max_daily_signals_total']}</b>"
-    )
+    lines.append(f"💵 Balance: <b>${GLOBAL_CONFIG['account_balance_usd']:.2f}</b> "
+                 f"({GLOBAL_CONFIG['account_type']})")
+    lines.append(f"📊 Risk/trade: {GLOBAL_CONFIG['risk_per_trade_pct']:.2f}% | "
+                 f"Hard-cap: {GLOBAL_CONFIG['max_actual_risk_pct']:.2f}%")
+    lines.append(f"📈 Sinyal hari ini: <b>{db.count_signals_today_utc()}/"
+                 f"{GLOBAL_CONFIG['max_daily_signals_total']}</b>")
     lines.append("")
+
+    # EURUSD macro
+    eur_cached = _load_cached_ohlcv(db, "EURUSD", "H4", ttl_hours=24.0)
+    if eur_cached is not None and not eur_cached.empty:
+        eur_df = compute_indicators(eur_cached, tick_size=float(EURUSD_CFG["tick_size"]))
+        eur_bias = classify_row_bias(eur_df.iloc[-1])
+        lines.append(f"🌐 <b>EURUSD macro bias</b>: {eur_bias}")
+        lines.append("")
 
     lines.append("<b>🔬 Validasi OOS (cached)</b>")
     any_val = False
@@ -2239,8 +2049,7 @@ def format_check_report(db: SignalDatabase) -> str:
                     f"  {gate}{div} <b>{_esc(sym)}</b> {_esc(mode)} — "
                     f"IS:{is_m.get('profit_factor', 0):.2f}({is_m.get('trades', 0)}t) → "
                     f"OOS:{oos.get('profit_factor', 0):.2f}({oos.get('trades', 0)}t, "
-                    f"E:{oos.get('expectancy_r', 0):+.2f}R){age_str}"
-                )
+                    f"E:{oos.get('expectancy_r', 0):+.2f}R){age_str}")
                 if not v.get("oos_healthy") and v.get("gate_reason"):
                     gr = _esc(str(v["gate_reason"])[:80])
                     lines.append(f"     <i>🚫 {gr}</i>")
@@ -2258,10 +2067,8 @@ def format_check_report(db: SignalDatabase) -> str:
             try:
                 ts_short = str(last["created_at"])[:16].replace("T", " ")
                 px = format_price(float(last["entry"]), int(cfg["digits"]))
-                lines.append(
-                    f"  • {_esc(sym)}: <b>{last['direction']}</b> @ {px} "
-                    f"({_esc(last['mode'])}) · {ts_short}"
-                )
+                lines.append(f"  • {_esc(sym)}: <b>{last['direction']}</b> @ {px} "
+                             f"({_esc(last['mode'])}) · {ts_short}")
             except (ValueError, TypeError):
                 lines.append(f"  • {_esc(sym)}: [data korup]")
         else:
@@ -2290,9 +2097,7 @@ def format_check_report(db: SignalDatabase) -> str:
     return "\n".join(lines)
 
 
-def process_telegram_updates(
-    db: SignalDatabase, auditor: ForensicAuditor
-) -> None:
+def process_telegram_updates(db: SignalDatabase, auditor: ForensicAuditor) -> None:
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         return
     last_id_raw = db.get_state("telegram_last_update_id")
@@ -2325,10 +2130,9 @@ def process_telegram_updates(
                 logger.exception("format_check_report gagal: %s", exc)
                 auditor.log("TELEGRAM_CMD", "ALL", "ALL", "ALL", "ERROR", str(exc)[:150])
         elif text_lc == "/start":
-            welcome = (
-                "🤖 <b>XAUUSD Signal Bot V4.2</b>\n"
-                "Perintah: /check atau /status"
-            )
+            welcome = ("🤖 <b>XAUUSD Signal Bot V5.0</b>\n"
+                       "Strategy: EURUSD macro + VWAP pullback\n"
+                       "Perintah: /check atau /status")
             if chat_id:
                 send_telegram_message(welcome, chat_id=chat_id)
         if update_id > 0:
@@ -2340,9 +2144,8 @@ def process_telegram_updates(
 # ==============================================================================
 
 def load_or_run_validation(
-    symbol: str, mode: str, primary_df: pd.DataFrame,
-    context_df: pd.DataFrame, macro_df: Optional[pd.DataFrame],
-    sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
+    symbol: str, mode: str, primary_df: pd.DataFrame, context_df: pd.DataFrame,
+    eurusd_df: Optional[pd.DataFrame], sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
     db: SignalDatabase, auditor: ForensicAuditor,
     ttl_hours: Optional[int] = None, force: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
@@ -2364,38 +2167,29 @@ def load_or_run_validation(
                 pass
 
     try:
-        live = optimize_and_validate(
-            symbol, mode, primary_df, context_df, macro_df,
-            sym_cfg, mode_cfg, auditor,
-        )
+        live = optimize_and_validate(symbol, mode, primary_df, context_df, eurusd_df,
+                                       sym_cfg, mode_cfg, auditor)
     except Exception as exc:
         logger.exception("optimize_and_validate gagal %s/%s: %s", symbol, mode, exc)
         auditor.log("VALIDATION", symbol, mode, mode_cfg["primary_tf"], "ERROR",
                     f"Optimize exception: {str(exc)[:180]}")
-        default_summary = {
-            "symbol": symbol, "mode": mode,
-            "best_params": {
-                "sl_mult": float(mode_cfg["sl_atr_mult"]),
-                "tp1_rr": float(mode_cfg["tp_rr"][0]),
-                "min_score": int(mode_cfg["min_score"]),
-            },
-            "is": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
-            "oos": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
-            "oos_healthy": False,
-            "gate_reason": f"EXCEPTION: {str(exc)[:120]}",
-            "is_oos_divergent": False,
-        }
-        return default_summary, None
+        return {"symbol": symbol, "mode": mode,
+                "best_params": {"sl_mult": float(mode_cfg["sl_atr_mult"]),
+                                "tp1_rr": float(mode_cfg["tp_rr"][0]),
+                                "min_score": int(mode_cfg["min_score"])},
+                "is": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
+                "oos": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
+                "oos_healthy": False,
+                "gate_reason": f"EXCEPTION: {str(exc)[:120]}",
+                "is_oos_divergent": False}, None
 
-    summary = {
-        "symbol": live["symbol"], "mode": live["mode"],
-        "best_params": live["best_params"],
-        "is": {k: v for k, v in live["is"].items() if k != "equity_curve"},
-        "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
-        "oos_healthy": bool(live["oos_healthy"]),
-        "gate_reason": live.get("gate_reason", "UNKNOWN"),
-        "is_oos_divergent": bool(live.get("is_oos_divergent", False)),
-    }
+    summary = {"symbol": live["symbol"], "mode": live["mode"],
+               "best_params": live["best_params"],
+               "is": {k: v for k, v in live["is"].items() if k != "equity_curve"},
+               "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
+               "oos_healthy": bool(live["oos_healthy"]),
+               "gate_reason": live.get("gate_reason", "UNKNOWN"),
+               "is_oos_divergent": bool(live.get("is_oos_divergent", False))}
     try:
         db.set_state(cache_key, json.dumps(summary, default=str))
         db.set_state(cache_ts_key, utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -2405,60 +2199,45 @@ def load_or_run_validation(
 
 
 # ==============================================================================
-# 12. LIVE PIPELINE PER MODE
+# 12. PIPELINE
 # ==============================================================================
 
-_PEER_SYMBOLS: Dict[str, str] = {}
-
-
-def _market_open_gate(symbol: str, sym_cfg: Dict[str, Any]) -> Tuple[bool, str]:
+def _market_open_gate(sym_cfg: Dict[str, Any]) -> Tuple[bool, str]:
     is_open, reason = is_market_open(sym_cfg["market_type"])
     return (True, "OK") if is_open else (False, reason)
 
 
 def run_symbol_mode(
     symbol: str, mode: str, sym_cfg: Dict[str, Any], mode_cfg: Dict[str, Any],
-    frames: Dict[str, pd.DataFrame], db: SignalDatabase, auditor: ForensicAuditor,
+    frames: Dict[str, pd.DataFrame], eurusd_df: Optional[pd.DataFrame],
+    db: SignalDatabase, auditor: ForensicAuditor,
     events: List[Dict[str, Any]], fresh_validations: List[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    p_tf, c_tf, m_tf = mode_cfg["primary_tf"], mode_cfg["context_tf"], mode_cfg["macro_tf"]
-    required = [p_tf, c_tf] + ([m_tf] if m_tf else [])
-    for tf in required:
+    p_tf, c_tf = mode_cfg["primary_tf"], mode_cfg["context_tf"]
+    for tf in (p_tf, c_tf):
         if tf not in frames:
-            auditor.log("CYCLE", symbol, mode, tf, "SKIP",
-                        f"TF_MISSING ({tf} tidak tersedia dari feed)")
+            auditor.log("CYCLE", symbol, mode, tf, "SKIP", f"TF_MISSING ({tf})")
             return None
 
     tick_size = float(sym_cfg["tick_size"])
-
     raw_ttl = float(GLOBAL_CONFIG["raw_ohlcv_ttl_hours"])
-    val_p_raw = _load_cached_ohlcv(db, symbol, p_tf, ttl_hours=raw_ttl)
-    if val_p_raw is None:
-        val_p_raw = frames[p_tf].copy()
+
+    # Cached raw for validation reproducibility
+    val_p_raw = _load_cached_ohlcv(db, symbol, p_tf, ttl_hours=raw_ttl) or frames[p_tf].copy()
+    if _load_cached_ohlcv(db, symbol, p_tf, ttl_hours=raw_ttl) is None:
         _cache_raw_ohlcv(db, symbol, p_tf, val_p_raw)
-    val_c_raw = _load_cached_ohlcv(db, symbol, c_tf, ttl_hours=raw_ttl)
-    if val_c_raw is None:
-        val_c_raw = frames[c_tf].copy()
+    val_c_raw = _load_cached_ohlcv(db, symbol, c_tf, ttl_hours=raw_ttl) or frames[c_tf].copy()
+    if _load_cached_ohlcv(db, symbol, c_tf, ttl_hours=raw_ttl) is None:
         _cache_raw_ohlcv(db, symbol, c_tf, val_c_raw)
-    val_m_raw = None
-    if m_tf:
-        val_m_raw = _load_cached_ohlcv(db, symbol, m_tf, ttl_hours=raw_ttl)
-        if val_m_raw is None:
-            val_m_raw = frames[m_tf].copy()
-            _cache_raw_ohlcv(db, symbol, m_tf, val_m_raw)
 
     val_primary = compute_indicators(val_p_raw, tick_size)
     val_context = compute_indicators(val_c_raw, tick_size)
-    val_macro = compute_indicators(val_m_raw, tick_size) if m_tf else None
-
     primary_df = compute_indicators(frames[p_tf], tick_size)
     context_df = compute_indicators(frames[c_tf], tick_size)
-    macro_df = compute_indicators(frames[m_tf], tick_size) if m_tf else None
 
     val_summary, val_live = load_or_run_validation(
-        symbol, mode, val_primary, val_context, val_macro,
-        sym_cfg, mode_cfg, db, auditor,
-    )
+        symbol, mode, val_primary, val_context, eurusd_df,
+        sym_cfg, mode_cfg, db, auditor)
     if val_live is not None:
         fresh_validations.append(val_live)
 
@@ -2468,17 +2247,15 @@ def run_symbol_mode(
         gate_reason = str(val_summary.get("gate_reason", "UNKNOWN"))
         div_flag = " ⚠️DIVERGENT" if val_summary.get("is_oos_divergent", False) else ""
         if GLOBAL_CONFIG["enforce_oos_gate"]:
-            auditor.log(
-                "SIGNAL_GATE", symbol, mode, p_tf, "BLOCK_OOS",
-                f"GATE_FAIL{div_flag} [{gate_reason}] | "
-                f"IS PF={is_metrics.get('profit_factor', 0):.2f}"
-                f"({is_metrics.get('trades', 0)}t) | "
-                f"OOS PF={oos_metrics.get('profit_factor', 0):.2f}"
-                f"({oos_metrics.get('trades', 0)}t,"
-                f"E={oos_metrics.get('expectancy_r', 0):+.3f}R)",
-                {"gate_reason": gate_reason,
-                 "is_oos_divergent": val_summary.get("is_oos_divergent", False)},
-            )
+            auditor.log("SIGNAL_GATE", symbol, mode, p_tf, "BLOCK_OOS",
+                        f"GATE_FAIL{div_flag} [{gate_reason}] | "
+                        f"IS PF={is_metrics.get('profit_factor', 0):.2f}"
+                        f"({is_metrics.get('trades', 0)}t) | "
+                        f"OOS PF={oos_metrics.get('profit_factor', 0):.2f}"
+                        f"({oos_metrics.get('trades', 0)}t,"
+                        f"E={oos_metrics.get('expectancy_r', 0):+.3f}R)",
+                        {"gate_reason": gate_reason,
+                         "is_oos_divergent": val_summary.get("is_oos_divergent", False)})
             return None
         else:
             auditor.log("SIGNAL_GATE", symbol, mode, p_tf, "WARN_OOS_BYPASS",
@@ -2499,14 +2276,9 @@ def run_symbol_mode(
         return None
 
     if not is_scalp_session_liquid(sym_cfg["market_type"], mode, bar_ts_py):
-        window = "06:30–17:30 UTC" if (
-            mode == "SCALP" and sym_cfg["market_type"] != "CRYPTO_24_7"
-        ) else "N/A"
-        auditor.log(
-            "SESSION", symbol, mode, p_tf, "SKIP",
-            f"KILLZONE_FILTER (bar={bar_ts_py.strftime('%H:%M UTC')}, "
-            f"window={window}, market_type={sym_cfg['market_type']})",
-        )
+        window = "07:00-10:00 & 13:00-15:30 UTC" if mode == "SCALP" else "24/5"
+        auditor.log("SESSION", symbol, mode, p_tf, "SKIP",
+                    f"KILLZONE_FILTER (bar={bar_ts_py.strftime('%H:%M UTC')}, window={window})")
         return None
 
     try:
@@ -2515,29 +2287,24 @@ def run_symbol_mode(
         if ctx_pos < 30:
             return None
         ctx_bias = classify_row_bias(context_df.iloc[ctx_pos])
-        mac_bias: Optional[str] = None
-        if macro_df is not None and m_tf is not None:
-            mac_ts_ns = macro_df["timestamp"].astype("int64").to_numpy()
-            mac_pos = get_closed_context_pos(mac_ts_ns, bar_ts, p_tf, m_tf)
-            if mac_pos >= 30:
-                mac_bias = classify_row_bias(macro_df.iloc[mac_pos])
     except (IndexError, KeyError, ValueError) as exc:
         auditor.log("CYCLE", symbol, mode, p_tf, "ERROR", f"bias_calc: {exc}")
         return None
 
+    eurusd_bias = classify_eurusd_bias(eurusd_df, bar_ts) if eurusd_df is not None else "RANGE"
+
     best_params = val_summary.get("best_params", {})
     sig = evaluate_setup_at_index(
-        primary_df, idx, ctx_bias, mac_bias, sym_cfg, mode_cfg,
+        primary_df, idx, ctx_bias, eurusd_bias, sym_cfg, mode_cfg,
         sl_mult_override=best_params.get("sl_mult"),
         tp1_rr_override=best_params.get("tp1_rr"),
-        min_score_override=best_params.get("min_score"),
-    )
+        min_score_override=best_params.get("min_score"))
+
     if sig["decision"] not in ("BUY", "SELL"):
-        auditor.log(
-            "SIGNAL_EVAL", symbol, mode, p_tf, "NO_SIGNAL",
-            str(sig.get("reason", "—")),
-            {"score": sig.get("score", 0), "regime": sig.get("regime", "—")},
-        )
+        auditor.log("SIGNAL_EVAL", symbol, mode, p_tf, "NO_SIGNAL",
+                    str(sig.get("reason", "—")),
+                    {"score": sig.get("score", 0), "regime": sig.get("regime", "—"),
+                     "eurusd_bias": eurusd_bias})
         return None
 
     direction = sig["direction"]
@@ -2547,32 +2314,23 @@ def run_symbol_mode(
         return None
 
     if db.count_signals_today_utc() >= GLOBAL_CONFIG["max_daily_signals_total"]:
-        auditor.log(
-            "DAILY_LIMIT", symbol, mode, p_tf, "BLOCK",
-            f"MAX_DAILY_REACHED ({GLOBAL_CONFIG['max_daily_signals_total']})",
-        )
+        auditor.log("DAILY_LIMIT", symbol, mode, p_tf, "BLOCK",
+                    f"MAX_DAILY_REACHED ({GLOBAL_CONFIG['max_daily_signals_total']})")
         return None
 
     ok, cd_reason = db.check_cooldown_and_flipflop(
         symbol, mode, direction,
         int(mode_cfg["cooldown_minutes"]),
-        int(mode_cfg["anti_flip_flop_minutes"]),
-    )
+        int(mode_cfg["anti_flip_flop_minutes"]))
     if not ok:
         auditor.log("COOLDOWN", symbol, mode, p_tf, "BLOCK", cd_reason)
         return None
 
-    peer = _PEER_SYMBOLS.get(symbol)
-    if peer and db.has_recent_correlated_signal(peer, direction, window_min=90):
-        auditor.log("CORRELATION", symbol, mode, p_tf, "BLOCK",
-                    f"PEER_{peer}_SAME_DIRECTION_{direction} (<=90m)")
-        return None
-
     sig["symbol"] = symbol
     sig["mode"] = mode
-    sig["direction"] = direction
     sig["timestamp_utc"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
     sig["oos_pf"] = float(val_summary.get("oos", {}).get("profit_factor", 0.0))
+    sig["eurusd_bias"] = eurusd_bias
 
     try:
         db.record_signal(sig)
@@ -2581,14 +2339,12 @@ def run_symbol_mode(
         auditor.log("DB_WRITE", symbol, mode, p_tf, "ERROR", str(exc)[:150])
         return None
 
-    auditor.log(
-        "SIGNAL_EMITTED", symbol, mode, p_tf, "SENT",
-        f"{direction} score={sig['score']} @ {sig['entry']}",
-        {"entry": sig["entry"], "sl": sig["sl"], "tp1": sig["tp1"],
-         "lot": sig["lot"], "risk_pct": sig["risk_pct"],
-         "score": sig["score"], "regime": sig["regime"],
-         "ctx_bias": ctx_bias, "mac_bias": mac_bias},
-    )
+    auditor.log("SIGNAL_EMITTED", symbol, mode, p_tf, "SENT",
+                f"{direction} score={sig['score']} @ {sig['entry']}",
+                {"entry": sig["entry"], "sl": sig["sl"], "tp1": sig["tp1"],
+                 "lot": sig["lot"], "risk_pct": sig["risk_pct"],
+                 "score": sig["score"], "regime": sig["regime"],
+                 "ctx_bias": ctx_bias, "eurusd_bias": eurusd_bias})
 
     try:
         text = format_signal_notification(sig, int(sym_cfg["digits"]))
@@ -2602,12 +2358,10 @@ def run_symbol_mode(
 
 
 # ==============================================================================
-# 13. ORKESTRASI CYCLE & MAIN
+# 13. ORKESTRASI
 # ==============================================================================
 
-def _send_outage_alert_once(
-    symbol: str, tf_errors: Dict[str, str], db: SignalDatabase
-) -> None:
+def _send_outage_alert_once(symbol: str, tf_errors: Dict[str, str], db: SignalDatabase) -> None:
     if not tf_errors:
         return
     now = utc_now()
@@ -2636,8 +2390,6 @@ def _needed_timeframes_for_symbol() -> List[str]:
     for mcfg in MODE_CONFIG.values():
         needed.add(mcfg["primary_tf"])
         needed.add(mcfg["context_tf"])
-        if mcfg["macro_tf"]:
-            needed.add(mcfg["macro_tf"])
     return sorted(needed)
 
 
@@ -2651,19 +2403,28 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
     except Exception as exc:
         logger.exception("Telegram polling error: %s", exc)
 
+    # Fetch EURUSD macro once per cycle
+    eurusd_df: Optional[pd.DataFrame] = None
+    try:
+        eurusd_df = _fetch_eurusd_h4(db, auditor)
+        if eurusd_df is not None and not eurusd_df.empty:
+            eur_bias = classify_row_bias(eurusd_df.iloc[-1])
+            logger.info("EURUSD macro bias: %s", eur_bias)
+    except Exception as exc:
+        logger.warning("EURUSD fetch gagal: %s", exc)
+
     fresh_validations: List[Dict[str, Any]] = []
     needed_tfs = _needed_timeframes_for_symbol()
 
     for symbol, sym_cfg in SYMBOLS_CONFIG.items():
-        market_open, mo_reason = _market_open_gate(symbol, sym_cfg)
+        market_open, mo_reason = _market_open_gate(sym_cfg)
         if not market_open:
             auditor.log("MARKET", symbol, "ALL", "ALL", "CLOSED", mo_reason)
             continue
 
         try:
             frames, sources, _live_bbo, tf_errors = fetch_symbol_timeframes_with_failover(
-                symbol, needed_tfs, sym_cfg, market_open, auditor,
-            )
+                symbol, needed_tfs, sym_cfg, market_open, auditor)
         except Exception as exc:
             logger.exception("fetch_symbol_timeframes_with_failover gagal %s: %s", symbol, exc)
             auditor.log("DATA_FEED", symbol, "ALL", "ALL", "ERROR", str(exc)[:150])
@@ -2673,22 +2434,17 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             _send_outage_alert_once(symbol, tf_errors, db)
             continue
 
-        auditor.log(
-            "DATA_FEED", symbol, "ALL", "ALL", "OK",
-            f"sources={sources}",
-            {"frames": {tf: len(df) for tf, df in frames.items()}},
-        )
+        auditor.log("DATA_FEED", symbol, "ALL", "ALL", "OK",
+                    f"sources={sources}",
+                    {"frames": {tf: len(df) for tf, df in frames.items()}})
 
         for mode, mode_cfg in MODE_CONFIG.items():
             try:
-                run_symbol_mode(
-                    symbol, mode, sym_cfg, mode_cfg,
-                    frames, db, auditor, events, fresh_validations,
-                )
+                run_symbol_mode(symbol, mode, sym_cfg, mode_cfg, frames, eurusd_df,
+                                db, auditor, events, fresh_validations)
             except Exception as exc:
                 logger.exception("run_symbol_mode gagal %s/%s: %s", symbol, mode, exc)
-                auditor.log("CYCLE", symbol, mode, mode_cfg["primary_tf"], "ERROR",
-                            str(exc)[:150])
+                auditor.log("CYCLE", symbol, mode, mode_cfg["primary_tf"], "ERROR", str(exc)[:150])
 
     if fresh_validations:
         try:
@@ -2710,10 +2466,10 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
 
 def main() -> None:
     logger.info("╔══════════════════════════════════════════════════════╗")
-    logger.info("║  XAUUSD Signal Bot V4.2 (Battle-Hardened)            ║")
+    logger.info("║  XAUUSD Signal Bot V5.0 BATTLE-READY                 ║")
+    logger.info("║  Strategy: EURUSD macro + VWAP pullback + tight TP   ║")
     logger.info("║  Account: %s | Balance: $%.2f",
                 GLOBAL_CONFIG["account_type"], GLOBAL_CONFIG["account_balance_usd"])
-    logger.info("║  Symbol: XAUUSD only | Modes: SCALP, SWING")
     logger.info("╚══════════════════════════════════════════════════════╝")
 
     db = SignalDatabase(GLOBAL_CONFIG["db_path"])
