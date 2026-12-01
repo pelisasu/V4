@@ -57,10 +57,14 @@ GLOBAL_CONFIG: Dict[str, Any] = {
     "is_split_ratio": 0.60,
     "min_is_trades": 8,
     "min_is_profit_factor": float(os.getenv("MIN_IS_PF", "0.90")),
-    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "5")),
-    "min_oos_trades_swing": int(os.getenv("MIN_OOS_TRADES_SWING", "4")),
+    "min_oos_trades_scalp": int(os.getenv("MIN_OOS_TRADES_SCALP", "6")),
     "min_oos_profit_factor": float(os.getenv("MIN_OOS_PF", "1.08")),
     "min_oos_expectancy_r": float(os.getenv("MIN_OOS_EXP_R", "0.03")),
+    "min_fold_trades_for_gate": int(os.getenv("MIN_FOLD_TRADES_FOR_GATE", "4")),
+    "max_fold_negative_r": float(os.getenv("MAX_FOLD_NEG_R", "-0.30")),
+    "validation_ttl_hours": int(os.getenv("VALIDATION_TTL_HOURS", "12")),
+    "is_oos_divergence_pf_low": float(os.getenv("IS_OOS_DIV_PF_LOW", "0.80")),
+    "is_oos_divergence_pf_high": float(os.getenv("IS_OOS_DIV_PF_HIGH", "2.50")),
     "enforce_oos_gate": os.getenv("ENFORCE_OOS_GATE", "true").lower() == "true",
     "enable_grid_search": os.getenv("ENABLE_GRID_SEARCH", "true").lower() == "true",
     "enable_news_blackout": os.getenv("ENABLE_NEWS_BLACKOUT", "true").lower() == "true",
@@ -361,7 +365,7 @@ def compute_discrete_tp_weights(lot: float, ideal_weights: Tuple[float, float, f
         return (0.0, 1.0, 0.0)
     if lot <= 0.025:
         return (0.50, 0.50, 0.0)
-    steps = max(3, int(round(lot / 0.01)))
+    steps = max(3, int(round(Decimal(str(lot)) / Decimal("0.01"))))
     s1 = max(1, int(math.floor(steps * ideal_weights[0])))
     s2 = max(1, int(math.floor(steps * ideal_weights[1])))
     if s1 + s2 >= steps:
@@ -2178,34 +2182,109 @@ def optimize_and_validate(
         best_params["sl_mult"], best_params["tp1_rr"], best_params["min_score"],
     )
 
-    min_oos_tr = int(GLOBAL_CONFIG["min_oos_trades_scalp"] if mode == "SCALP" else GLOBAL_CONFIG["min_oos_trades_swing"])
-    folds_non_collapsing = (
-        (oos_f1["expectancy_r"] > -0.25 or oos_f1["trades"] == 0)
-        and (oos_f2["expectancy_r"] > -0.25 or oos_f2["trades"] == 0)
+        min_oos_tr = int(
+        GLOBAL_CONFIG["min_oos_trades_scalp"]
+        if mode == "SCALP"
+        else GLOBAL_CONFIG["min_oos_trades_swing"]
     )
-    is_viable = best_is_res["profit_factor"] >= float(GLOBAL_CONFIG["min_is_profit_factor"])
 
-    is_healthy = (
-        is_viable
-        and oos_res["trades"] >= min_oos_tr
-        and oos_res["profit_factor"] >= GLOBAL_CONFIG["min_oos_profit_factor"]
-        and oos_res["expectancy_r"] >= GLOBAL_CONFIG["min_oos_expectancy_r"]
-        and folds_non_collapsing
-    )
+    # Fold gate adaptif — trade count aware
+    min_fold_tr = int(GLOBAL_CONFIG["min_fold_trades_for_gate"])
+    max_neg_r = float(GLOBAL_CONFIG["max_fold_negative_r"])
+
+    def _fold_ok(fold_res: Dict[str, Any]) -> Tuple[bool, str]:
+        tr = int(fold_res.get("trades", 0))
+        e_r = float(fold_res.get("expectancy_r", 0.0))
+        if tr == 0:
+            return True, "EMPTY"
+        if tr < min_fold_tr:
+            return True, f"SKIP(TR={tr}<{min_fold_tr})"
+        if e_r <= max_neg_r:
+            return False, f"COLLAPSE(E={e_r:+.2f}R<= {max_neg_r:+.2f}R,TR={tr})"
+        return True, "OK"
+
+    f1_ok, f1_tag = _fold_ok(oos_f1)
+    f2_ok, f2_tag = _fold_ok(oos_f2)
+    folds_non_collapsing = f1_ok and f2_ok
+
+    # IS trade gate — HARD enforce
+    min_is_tr = int(GLOBAL_CONFIG["min_is_trades"])
+    is_tr_ok = best_is_res["trades"] >= min_is_tr
+    is_pf_ok = best_is_res["profit_factor"] >= float(GLOBAL_CONFIG["min_is_profit_factor"])
+    is_viable = is_tr_ok and is_pf_ok
+
+    # OOS gates — explicit breakdown
+    oos_tr_ok = oos_res["trades"] >= min_oos_tr
+    oos_pf_ok = oos_res["profit_factor"] >= float(GLOBAL_CONFIG["min_oos_profit_factor"])
+    oos_e_ok = oos_res["expectancy_r"] >= float(GLOBAL_CONFIG["min_oos_expectancy_r"])
+
+    is_healthy = is_viable and oos_tr_ok and oos_pf_ok and oos_e_ok and folds_non_collapsing
+
+    failures: List[str] = []
+    if not is_tr_ok:
+        failures.append(f"IS_TRADES_LOW({best_is_res['trades']}<{min_is_tr})")
+    if not is_pf_ok:
+        failures.append(f"IS_PF_LOW({best_is_res['profit_factor']:.2f}<{GLOBAL_CONFIG['min_is_profit_factor']:.2f})")
+    if not oos_tr_ok:
+        failures.append(f"OOS_TRADES_LOW({oos_res['trades']}<{min_oos_tr})")
+    if not oos_pf_ok:
+        failures.append(f"OOS_PF_LOW({oos_res['profit_factor']:.2f}<{GLOBAL_CONFIG['min_oos_profit_factor']:.2f})")
+    if not oos_e_ok:
+        failures.append(f"OOS_E_LOW({oos_res['expectancy_r']:+.3f}<{GLOBAL_CONFIG['min_oos_expectancy_r']:+.2f})")
+    if not f1_ok:
+        failures.append(f"FOLD1_FAIL({f1_tag})")
+    if not f2_ok:
+        failures.append(f"FOLD2_FAIL({f2_tag})")
+
+    gate_reason = "PASS" if not failures else " | ".join(failures)
     audit_status = "VALIDATED_OOS" if is_healthy else "OOS_EDGE_UNPROVEN"
+
     auditor.log(
         "BACKTEST_VALIDATION",
         symbol,
         mode,
         mode_cfg["primary_tf"],
         audit_status,
-        f"IS={best_is_res['trades']}t(PF:{best_is_res['profit_factor']}), OOS={oos_res['trades']}t(PF:{oos_res['profit_factor']}, E:{oos_res['expectancy_r']:+.3f}R, F1:{oos_f1['expectancy_r']:+.2f}R, F2:{oos_f2['expectancy_r']:+.2f}R)",
+        f"IS={best_is_res['trades']}t(PF:{best_is_res['profit_factor']:.2f}) | "
+        f"OOS={oos_res['trades']}t(PF:{oos_res['profit_factor']:.2f}, E:{oos_res['expectancy_r']:+.3f}R) | "
+        f"F1({oos_f1['trades']}t):{oos_f1['expectancy_r']:+.2f}R[{f1_tag}] "
+        f"F2({oos_f2['trades']}t):{oos_f2['expectancy_r']:+.2f}R[{f2_tag}] | "
+        f"gate={'PASS' if is_healthy else gate_reason}",
         {
             "best_params": best_params,
             "in_sample": {k: v for k, v in best_is_res.items() if k != "equity_curve"},
             "out_of_sample": {k: v for k, v in oos_res.items() if k != "equity_curve"},
+            "oos_fold_1": {k: v for k, v in oos_f1.items() if k != "equity_curve"},
+            "oos_fold_2": {k: v for k, v in oos_f2.items() if k != "equity_curve"},
+            "gate_reason": gate_reason,
         },
     )
+
+    # Flag IS/OOS divergence
+    is_oos_divergent = (
+        best_is_res["profit_factor"] < float(GLOBAL_CONFIG["is_oos_divergence_pf_low"])
+        and oos_res["profit_factor"] > float(GLOBAL_CONFIG["is_oos_divergence_pf_high"])
+        and oos_res["trades"] >= min_oos_tr
+    ) or (
+        best_is_res["profit_factor"] > float(GLOBAL_CONFIG["is_oos_divergence_pf_high"])
+        and oos_res["profit_factor"] < float(GLOBAL_CONFIG["is_oos_divergence_pf_low"])
+    )
+    if is_oos_divergent:
+        auditor.log(
+            "REGIME_CHECK",
+            symbol,
+            mode,
+            mode_cfg["primary_tf"],
+            "WARN_DIVERGENCE",
+            f"IS/OOS divergence: IS PF={best_is_res['profit_factor']:.2f} vs "
+            f"OOS PF={oos_res['profit_factor']:.2f} — possible regime shift or data snooping",
+            {
+                "is_pf": best_is_res["profit_factor"],
+                "oos_pf": oos_res["profit_factor"],
+                "is_trades": best_is_res["trades"],
+                "oos_trades": oos_res["trades"],
+            },
+        )
 
     return {
         "symbol": symbol,
@@ -2213,7 +2292,11 @@ def optimize_and_validate(
         "best_params": best_params,
         "is": best_is_res,
         "oos": oos_res,
+        "oos_f1": oos_f1,
+        "oos_f2": oos_f2,
         "oos_healthy": is_healthy,
+        "gate_reason": gate_reason,
+        "is_oos_divergent": is_oos_divergent,
     }
 
 
@@ -2359,7 +2442,7 @@ def send_telegram_photo(photo_path: str, caption: str) -> bool:
     with open(photo_path, "rb") as fh:
         res = _telegram_request(
             "sendPhoto",
-            payload={"chat_id": target_chat, "caption": _esc(caption[:1000]), "parse_mode": "HTML"},
+              payload={"chat_id": target_chat, "caption": caption[:1000], "parse_mode": "HTML"},
             files={"photo": fh},
             timeout=20.0,
         )
@@ -2393,6 +2476,10 @@ def send_discord_message(text: str) -> None:
             backoff *= 2.0
 
 
+# ==============================================================================
+# 9. KOMUNIKASI TELEGRAM (HTML ESCAPED), BACKOFF & /check — FORMAT SINYAL
+# ==============================================================================
+
 def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
     """Render notifikasi Telegram/Discord sinyal — presisi desimal sesuai `digits` broker."""
     now_hhmm = utc_now().strftime("%H:%M UTC")
@@ -2418,7 +2505,6 @@ def format_signal_notification(sig: Dict[str, Any], digits: int) -> str:
     confidence_icon = "🟢" if score >= 82 else ("🟡" if score >= 74 else "🟠")
 
     if lot_val <= 0.015:
-        # Single-lot: 100% close @ TP2, trail -0.25R @ +1R, BE @ TP1
         exec_plan = (
             "🎯 <b>EKSEKUSI 0.01 LOT (SINGLE-SHOT)</b>\n"
             f"  • CLOSE 100% di <b>TP2</b> ({tp2_str})\n"
@@ -2499,7 +2585,6 @@ def format_check_report(db: SignalDatabase) -> str:
     lines.append(f"📊 <b>BOT STATUS</b> | {now.strftime('%Y-%m-%d %H:%M UTC')}")
     lines.append("━━━━━━━━━━━━━━━━━━━━━━━━")
 
-    # Akun & Risk
     lines.append(
         f"💵 Balance: <b>${GLOBAL_CONFIG['account_balance_usd']:.2f}</b> "
         f"({GLOBAL_CONFIG['account_type']})"
@@ -2514,7 +2599,7 @@ def format_check_report(db: SignalDatabase) -> str:
     )
     lines.append("")
 
-    # Validasi OOS per symbol/mode
+    # PATCH F — Validasi dengan gate_reason & divergence flag
     lines.append("<b>🔬 Validasi OOS (cached)</b>")
     any_val = False
     for sym in SYMBOLS_CONFIG:
@@ -2525,13 +2610,18 @@ def format_check_report(db: SignalDatabase) -> str:
             try:
                 v = json.loads(val_json)
                 gate = "✅" if v.get("oos_healthy") else "❌"
+                div = " ⚠️" if v.get("is_oos_divergent") else ""
                 oos = v.get("oos", {})
+                is_m = v.get("is", {})
                 lines.append(
-                    f"  {gate} {_esc(sym)} {mode} — "
-                    f"PF:{oos.get('profit_factor', 0):.2f} "
-                    f"({oos.get('trades', 0)}t) "
-                    f"E:{oos.get('expectancy_r', 0):+.2f}R"
+                    f"  {gate}{div} <b>{_esc(sym)}</b> {_esc(mode)} — "
+                    f"IS:{is_m.get('profit_factor', 0):.2f}({is_m.get('trades', 0)}t) → "
+                    f"OOS:{oos.get('profit_factor', 0):.2f}({oos.get('trades', 0)}t, "
+                    f"E:{oos.get('expectancy_r', 0):+.2f}R)"
                 )
+                if not v.get("oos_healthy") and v.get("gate_reason"):
+                    gr = _esc(str(v["gate_reason"])[:80])
+                    lines.append(f"     <i>🚫 {gr}</i>")
                 any_val = True
             except (json.JSONDecodeError, KeyError, TypeError):
                 continue
@@ -2539,7 +2629,6 @@ def format_check_report(db: SignalDatabase) -> str:
         lines.append("  <i>Belum ada validasi tersimpan.</i>")
     lines.append("")
 
-    # Sinyal terakhir per symbol
     lines.append("<b>📍 Sinyal Terakhir</b>")
     for sym, cfg in SYMBOLS_CONFIG.items():
         last = db.get_last_signal(sym)
@@ -2557,7 +2646,6 @@ def format_check_report(db: SignalDatabase) -> str:
             lines.append(f"  • {_esc(sym)}: <i>belum ada</i>")
     lines.append("")
 
-    # Statistik audit hari ini
     stats = _fetch_audit_stats_today(db)
     if stats:
         lines.append("<b>📝 Audit hari ini</b>")
@@ -2565,7 +2653,6 @@ def format_check_report(db: SignalDatabase) -> str:
             lines.append(f"  • {_esc(status)}: {cnt}")
         lines.append("")
 
-    # Audit terbaru
     recent = _fetch_recent_audit(db, limit=6)
     if recent:
         lines.append("<b>🔍 6 Event Terakhir</b>")
@@ -2645,13 +2732,16 @@ def load_or_run_validation(
     mode_cfg: Dict[str, Any],
     db: SignalDatabase,
     auditor: ForensicAuditor,
-    ttl_hours: int = 6,
+    ttl_hours: Optional[int] = None,
     force: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """
     Return: (summary_dict, live_full_dict_or_None).
     `live_full_dict` hanya dikembalikan saat validasi FRESH (untuk render chart).
     """
+    if ttl_hours is None:
+        ttl_hours = int(GLOBAL_CONFIG["validation_ttl_hours"])
+
     cache_key = f"validation_{symbol}_{mode}"
     cache_ts_key = f"{cache_key}_ts"
 
@@ -2668,7 +2758,6 @@ def load_or_run_validation(
             except (ValueError, json.JSONDecodeError):
                 pass
 
-    # Fresh run
     try:
         live = optimize_and_validate(
             symbol, mode, primary_df, context_df, macro_df, sym_cfg, mode_cfg, auditor
@@ -2689,9 +2778,12 @@ def load_or_run_validation(
             "is": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
             "oos": {"trades": 0, "profit_factor": 0.0, "expectancy_r": 0.0},
             "oos_healthy": False,
+            "gate_reason": f"EXCEPTION: {str(exc)[:120]}",
+            "is_oos_divergent": False,
         }
         return default_summary, None
 
+    # PATCH C — summary dengan gate_reason & divergence
     summary = {
         "symbol": live["symbol"],
         "mode": live["mode"],
@@ -2699,6 +2791,8 @@ def load_or_run_validation(
         "is": {k: v for k, v in live["is"].items() if k != "equity_curve"},
         "oos": {k: v for k, v in live["oos"].items() if k != "equity_curve"},
         "oos_healthy": bool(live["oos_healthy"]),
+        "gate_reason": live.get("gate_reason", "UNKNOWN"),
+        "is_oos_divergent": bool(live.get("is_oos_divergent", False)),
     }
     try:
         db.set_state(cache_key, json.dumps(summary, default=str))
@@ -2752,29 +2846,35 @@ def run_symbol_mode(
     context_df = compute_indicators(frames[c_tf], tick_size)
     macro_df = compute_indicators(frames[m_tf], tick_size) if m_tf else None
 
-    # Validasi cached
     val_summary, val_live = load_or_run_validation(
         symbol, mode, primary_df, context_df, macro_df, sym_cfg, mode_cfg, db, auditor,
     )
     if val_live is not None:
         fresh_validations.append(val_live)
 
+    # PATCH D — Signal Gate Log (informatif & fix misleading)
     if not val_summary.get("oos_healthy", False):
+        is_metrics = val_summary.get("is", {})
+        oos_metrics = val_summary.get("oos", {})
+        gate_reason = str(val_summary.get("gate_reason", "UNKNOWN"))
+        divergence_flag = " ⚠️DIVERGENT" if val_summary.get("is_oos_divergent", False) else ""
+
         if GLOBAL_CONFIG["enforce_oos_gate"]:
             auditor.log(
                 "SIGNAL_GATE", symbol, mode, p_tf, "BLOCK_OOS",
-                f"OOS unhealthy — PF={val_summary['oos'].get('profit_factor', 0):.2f}, "
-                f"trades={val_summary['oos'].get('trades', 0)}, "
-                f"E={val_summary['oos'].get('expectancy_r', 0):+.3f}R",
+                f"GATE_FAIL{divergence_flag} [{gate_reason}] | "
+                f"IS PF={is_metrics.get('profit_factor', 0):.2f}({is_metrics.get('trades', 0)}t) | "
+                f"OOS PF={oos_metrics.get('profit_factor', 0):.2f}"
+                f"({oos_metrics.get('trades', 0)}t,E={oos_metrics.get('expectancy_r', 0):+.3f}R)",
+                {"gate_reason": gate_reason, "is_oos_divergent": val_summary.get("is_oos_divergent", False)},
             )
             return None
         else:
             auditor.log(
                 "SIGNAL_GATE", symbol, mode, p_tf, "WARN_OOS_BYPASS",
-                "OOS unhealthy tapi ENFORCE_OOS_GATE=false",
+                f"OOS unhealthy tapi ENFORCE_OOS_GATE=false — {gate_reason}",
             )
 
-    # Bar tertutup terakhir
     try:
         idx = get_closed_bar_index(primary_df, p_tf)
     except Exception as exc:
@@ -2789,15 +2889,19 @@ def run_symbol_mode(
     except (AttributeError, ValueError):
         return None
 
-    # Killzone filter
+    # PATCH E — Killzone message informatif
     if not is_scalp_session_liquid(sym_cfg["market_type"], mode, bar_ts_py):
+        if mode == "SCALP" and sym_cfg["market_type"] != "CRYPTO_24_7":
+            window = "06:30–17:30 UTC"
+        else:
+            window = "N/A"
         auditor.log(
             "SESSION", symbol, mode, p_tf, "SKIP",
-            f"KILLZONE_FILTER (bar_ts={bar_ts_py.strftime('%H:%M UTC')})",
+            f"KILLZONE_FILTER (bar={bar_ts_py.strftime('%H:%M UTC')}, "
+            f"window={window}, market_type={sym_cfg['market_type']})",
         )
         return None
 
-    # Bias MTF non-leaking
     try:
         ctx_ts_ns = context_df["timestamp"].astype("int64").to_numpy()
         ctx_pos = get_closed_context_pos(ctx_ts_ns, bar_ts, p_tf, c_tf)
@@ -2815,7 +2919,6 @@ def run_symbol_mode(
         auditor.log("CYCLE", symbol, mode, p_tf, "ERROR", f"bias_calc: {exc}")
         return None
 
-    # Evaluasi
     best_params = val_summary.get("best_params", {})
     sig = evaluate_setup_at_index(
         primary_df, idx, ctx_bias, mac_bias, sym_cfg, mode_cfg,
@@ -2834,14 +2937,13 @@ def run_symbol_mode(
 
     direction = sig["direction"]
 
-    # --- Pre-emission gates (urut dari termurah ke termahal) ---
-    # 1. News blackout
+    # Gate 1 — News blackout
     is_blackout, blackout_reason = check_news_blackout(sym_cfg["currencies"], events)
     if is_blackout:
         auditor.log("NEWS", symbol, mode, p_tf, "BLOCK", blackout_reason)
         return None
 
-    # 2. Daily total limit
+    # Gate 2 — Daily limit
     if db.count_signals_today_utc() >= GLOBAL_CONFIG["max_daily_signals_total"]:
         auditor.log(
             "DAILY_LIMIT", symbol, mode, p_tf, "BLOCK",
@@ -2849,7 +2951,7 @@ def run_symbol_mode(
         )
         return None
 
-    # 3. Cooldown & anti flip-flop
+    # Gate 3 — Cooldown & anti flip-flop
     ok, cd_reason = db.check_cooldown_and_flipflop(
         symbol, mode, direction,
         int(mode_cfg["cooldown_minutes"]),
@@ -2859,7 +2961,7 @@ def run_symbol_mode(
         auditor.log("COOLDOWN", symbol, mode, p_tf, "BLOCK", cd_reason)
         return None
 
-    # 4. Correlation guard (BTC ↔ ETH)
+    # Gate 4 — Correlation guard (BTC ↔ ETH)
     peer = _PEER_SYMBOLS.get(symbol)
     if peer and db.has_recent_correlated_signal(peer, direction, window_min=90):
         auditor.log(
@@ -2868,7 +2970,6 @@ def run_symbol_mode(
         )
         return None
 
-    # --- Enrich & record ---
     sig["symbol"] = symbol
     sig["mode"] = mode
     sig["direction"] = direction
@@ -2893,7 +2994,6 @@ def run_symbol_mode(
         },
     )
 
-    # --- Kirim notifikasi ---
     try:
         text = format_signal_notification(sig, int(sym_cfg["digits"]))
         send_telegram_message(text)
@@ -2949,26 +3049,20 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
     cycle_start = time.time()
     logger.info("=== CYCLE START ===")
 
-    # 1. Kalender makro (cached 4h)
     events = fetch_high_impact_events(db, auditor)
 
-    # 2. Polling Telegram /check
     try:
         process_telegram_updates(db, auditor)
     except Exception as exc:
         logger.exception("Telegram polling error: %s", exc)
 
-    # 3. Iterasi symbol
     fresh_validations: List[Dict[str, Any]] = []
     needed_tfs = _needed_timeframes_for_symbol()
 
     for symbol, sym_cfg in SYMBOLS_CONFIG.items():
-        # Market-open gate
         market_open, mo_reason = _market_open_gate(symbol, sym_cfg)
         if not market_open:
-            auditor.log(
-                "MARKET", symbol, "ALL", "ALL", "CLOSED", mo_reason,
-            )
+            auditor.log("MARKET", symbol, "ALL", "ALL", "CLOSED", mo_reason)
             continue
 
         try:
@@ -2990,7 +3084,6 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
             {"frames": {tf: len(df) for tf, df in frames.items()}},
         )
 
-        # Iterasi mode
         for mode, mode_cfg in MODE_CONFIG.items():
             try:
                 run_symbol_mode(
@@ -3004,7 +3097,6 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
                     str(exc)[:150],
                 )
 
-    # 4. Render chart hanya untuk validasi fresh
     if fresh_validations:
         try:
             render_backtest_chart(fresh_validations, GLOBAL_CONFIG["chart_path"])
@@ -3012,7 +3104,6 @@ def run_cycle(db: SignalDatabase, auditor: ForensicAuditor) -> None:
         except Exception as exc:
             logger.warning("Chart render gagal: %s", exc)
 
-    # 5. Flush audit ke SQLite
     try:
         if auditor.entries:
             db.save_audit_entries(auditor.entries)
