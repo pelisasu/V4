@@ -192,3 +192,4 @@ jobs:
             bot/backtest_performance_v4_2.png
             bot/latest_signals.json
             bot/calibrated_params_v4_2.json
+
