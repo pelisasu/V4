@@ -2588,7 +2588,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
                 f"• <b>{inst}</b> ⛔ off ({oos_passes}/{n_folds} F, OOS PF {stitched_oos_pf:.2f}, Full PF {full_r['profit_factor']:.2f}, MC {mc_prob:.0%})"
             )
 
-    _atomic_write_json(PARAMS_PATH, calibrated, indent=2)
+    _write_calibrated_with_meta(calibrated)
     if summary_lines:
         _notify_all(f"📊 <b>Walk-Forward ({mode})</b>\n" + "\n".join(summary_lines))
     if plot_chart and curves and HAS_MPL:
@@ -2605,8 +2605,32 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
         plt.close()
 
 
-def calibration_due(conn: sqlite3.Connection) -> bool:
+def calibration_config_sig() -> str:
+    return f"{BOT_VERSION}|{EXIT_STYLE}|{GLOBAL['bt_min_oos_trades']}|{WF_FOUR_FOLD_MIN_BARS}"
+
+
+def calibration_config_stale() -> bool:
     if not os.path.exists(PARAMS_PATH):
+        return True
+    try:
+        cal = load_calibrated_params()
+        meta = cal.get("_meta")
+        return not isinstance(meta, dict) or meta.get("config_sig") != calibration_config_sig()
+    except Exception:
+        return True
+
+
+def _write_calibrated_with_meta(calibrated: Dict[str, Any]) -> None:
+    calibrated["_meta"] = {
+        "bot_version": BOT_VERSION,
+        "config_sig": calibration_config_sig(),
+        "updated_at": now_utc_iso(),
+    }
+    _atomic_write_json(PARAMS_PATH, calibrated, indent=2)
+
+
+def calibration_due(conn: sqlite3.Connection) -> bool:
+    if calibration_config_stale():
         return True
     last = state_get(conn, "last_cal_ts")
     if not last:
@@ -2630,6 +2654,8 @@ def run_daily_calibration_if_due(conn: sqlite3.Connection) -> None:
         cal = load_calibrated_params()
         lines = [f"🧪 <b>Bot {BOT_VERSION} Daily Calibration</b> | {now_utc_iso()}"]
         for key in sorted(cal):
+            if ":" not in key:
+                continue
             d = cal[key] or {}
             flag = "✅ ENABLED" if d.get("enabled", True) else "⛔ DISABLED"
             mc = int(round(100.0 * float(d.get("mc_prob", 0.0) or 0.0)))
@@ -3240,8 +3266,8 @@ def run_live(conn: sqlite3.Connection) -> None:
         logging.warning("[weekly-lock] active: live signal generation skipped")
         return
 
-    if not os.path.exists(PARAMS_PATH):
-        logging.info(f"[cal-bootstrap] {PARAMS_PATH} belum ada — menjalankan kalibrasi walk-forward awal")
+    if calibration_config_stale():
+        logging.info(f"[cal-bootstrap] {PARAMS_PATH} hilang/usang vs config ({calibration_config_sig()}) — menjalankan kalibrasi walk-forward")
         run_daily_calibration_if_due(conn)
 
     calibrated = load_calibrated_params()
@@ -3511,7 +3537,7 @@ def run_shadow_evaluation(conn: sqlite3.Connection, preloaded_data: Optional[Dic
     now_iso = now_utc_iso()
 
     for key, base in sorted(cal.items()):
-        if not isinstance(base, dict) or (not base.get("enabled", False) and key not in SHADOW_FORCE):
+        if ":" not in key or not isinstance(base, dict) or (not base.get("enabled", False) and key not in SHADOW_FORCE):
             continue
         inst, mode = key.split(":", 1)
         try:
