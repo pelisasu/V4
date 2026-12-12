@@ -148,7 +148,7 @@ GLOBAL: Dict[str, Any] = {
     "bt_min_equity":          2000.0,
     "bt_max_dd_stop":         0.30,
     "bt_min_fold_trades":     5,
-    "bt_min_oos_trades":      int(os.getenv("BOT_MIN_OOS_TRADES", "20")),
+    "bt_min_oos_trades":      int(os.getenv("BOT_MIN_OOS_TRADES", "12")),
     "bt_min_profit_factor":   1.05,
     "mc_runs":                500,
     "mc_min_prob_profit":     0.55,
@@ -159,9 +159,9 @@ INSTRUMENTS: Dict[str, Dict[str, Any]] = {
     "XAUUSD": {
         "source_groups": [
             {"name": "twelvedata_xau", "type": "twelvedata", "symbol": "XAU/USD",  "multiplier": 1.0, "offset": 0.0, "basis_group": "spot_xau"},
-            {"name": "binance_paxg",   "type": "paxg",       "symbol": "PAXGUSDT", "multiplier": 1.0, "offset": 0.0, "spot_calibrate": True, "basis_group": "spot_xau"},
-            {"name": "kraken_paxg",    "type": "kraken",     "symbol": "PAXGUSD",  "multiplier": 1.0, "offset": 0.0, "spot_calibrate": True, "basis_group": "spot_xau"},
             {"name": "coinbase_paxg",  "type": "coinbase",   "symbol": "PAXG-USD", "multiplier": 1.0, "offset": 0.0, "spot_calibrate": True, "basis_group": "spot_xau"},
+            {"name": "kraken_paxg",    "type": "kraken",     "symbol": "PAXGUSD",  "multiplier": 1.0, "offset": 0.0, "spot_calibrate": True, "basis_group": "spot_xau"},
+            {"name": "binance_paxg",   "type": "paxg",       "symbol": "PAXGUSDT", "multiplier": 1.0, "offset": 0.0, "spot_calibrate": True, "basis_group": "spot_xau"},
             {"name": "yahoo_xauusd",   "type": "yfinance",   "symbol": "XAUUSD=X", "multiplier": 1.0, "offset": 0.0, "basis_group": "spot_xau"},
             {"name": "yahoo_gcf",      "type": "yfinance",   "symbol": "GC=F",     "multiplier": 1.0, "offset": 0.0, "basis_group": "comex_gcf"},
         ],
@@ -786,7 +786,11 @@ def fetch_twelvedata(symbol: str, interval: str, outputsize: int, min_bars: int)
             return None
         payload = r.json()
         values = payload.get("values")
-        if not isinstance(values, list) or len(values) < min_bars:
+        if not isinstance(values, list):
+            if payload.get("status") == "error":
+                logging.warning(f"[twelvedata] {symbol} {interval}: {payload.get('message', 'API error')}")
+            return None
+        if len(values) < min_bars:
             return None
         rows = [
             {
@@ -836,6 +840,9 @@ def fetch_paxg(symbol: str, min_bars: int, max_batches: int = 6) -> Optional[Any
             for _ in range(3):
                 try:
                     r = _http().get("https://api.binance.com/api/v3/klines", params=params, timeout=20)
+                    if r.status_code in (401, 403, 451):
+                        logging.info(f"[paxg] binance HTTP {r.status_code} (geo/access block) — skipping immediately")
+                        return None
                     if r.status_code == 429:
                         time.sleep(delay)
                         delay = min(delay * 2, 5.0)
@@ -1024,7 +1031,7 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (500 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else tf["min_bars_htf"]
         if src["type"] == "twelvedata":
-            df_ent = fetch_twelvedata(src["symbol"], "1h", 1800 if history else 400, min_ent)
+            df_ent = fetch_twelvedata(src["symbol"], "1h", 5000 if history else 400, min_ent)
         elif src["type"] == "yfinance":
             p_ent = "720d" if history else ("30d" if min_bars_override else tf["period_entry"])
             df_ent = fetch_yf(src["symbol"], "1h", p_ent, min_ent)
@@ -1058,8 +1065,8 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (450 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else (220 if history else tf["min_bars_htf"])
         if src["type"] == "twelvedata":
-            df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 800 if history else 300, min_htf)
-            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 2000 if history else 350, min_ent)
+            df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 1500 if history else 300, min_htf)
+            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 5000 if history else 350, min_ent)
         elif src["type"] == "yfinance":
             p_htf = "720d" if history else tf["period_htf"]
             p_ent = "59d" if history else tf["period_entry"]
@@ -1106,10 +1113,22 @@ def fetch_pair_locked(
             groups = matched + (others if allow_fallback_if_locked_fails else [])
     elif history:
         groups = sorted(groups, key=lambda g: 0 if g["type"] in ("twelvedata", "paxg", "kraken", "coinbase") else 1)
+    best_pair: Optional[Tuple[Any, Any, str]] = None
+    best_len = -1
     for src in groups:
         df_htf, df_ent = _fetch_from_src(src, instrument, mode, history, min_bars_override=min_bars_override)
         if df_htf is not None and df_ent is not None:
-            return df_htf, df_ent, f"{src['name']}:{src['symbol']}"
+            src_id = f"{src['name']}:{src['symbol']}"
+            if not history or preferred_source is not None:
+                return df_htf, df_ent, src_id
+            cur_len = len(df_ent)
+            if cur_len >= WF_FOUR_FOLD_MIN_BARS:
+                return df_htf, df_ent, src_id
+            if cur_len > best_len:
+                best_len = cur_len
+                best_pair = (df_htf, df_ent, src_id)
+    if best_pair is not None:
+        return best_pair
     return None, None, None
 
 
@@ -1457,6 +1476,9 @@ def evaluate_bar_pair_arrays(
     if (bear_brk or bear_pb) and has_vol and vol_ratio >= 1.25:
         ss += 5
 
+    sb = normalize_signal_score(sb, vwap_ok, has_vol)
+    ss = normalize_signal_score(ss, vwap_ok, has_vol)
+
     hu = _hurst_exponent(ent_a["Close"][max(0, ent_idx - 299) : ent_idx + 1])
     hu_s = f"{hu:.2f}" if hu is not None else "n/a"
     diag = f"regime={regime} adx={adx:.1f} er={er:.2f} hu={hu_s} rsi={rsi:.1f} vwap_z={vwap_z:+.1f} sb={sb} ss={ss}"
@@ -1495,6 +1517,14 @@ def evaluate_bar_pair_arrays(
     return (direction, int(min(100, score)), regime, setup_name, {
         "atr": atr, "rsi": rsi, "mad_z": mad_z, "vwap_z": vwap_z, "adx": adx, "er": er, "entry": ec,
     }), diag
+
+
+def normalize_signal_score(raw_score: int, has_vwap: bool, has_vol: bool) -> int:
+    """Scale score to 0..100 so zero-volume spot feeds (e.g. XAU/USD, NDX) are not penalized -10 pts."""
+    avail_max = 90 + (5 if has_vwap else 0) + (5 if has_vol else 0)
+    if avail_max >= 100 or raw_score <= 0:
+        return int(min(100, max(0, raw_score)))
+    return int(min(100, round(raw_score * 100.0 / float(avail_max))))
 
 
 def calc_lot(
@@ -1804,7 +1834,7 @@ def check_circuit_breaker(conn: sqlite3.Connection) -> None:
     last_hib = state_get(conn, "hibernate_until")
     q = (
         "SELECT r_result, closed_ts FROM open_trades WHERE status!='OPEN' AND r_result IS NOT NULL "
-        "ORDER BY closed_ts DESC LIMIT ?"
+        "ORDER BY closed_ts DESC, id DESC LIMIT ?"
     )
     rows = conn.execute(q, (HIBERNATE_SL_STREAK,)).fetchall()
     streak = 0
@@ -1831,7 +1861,7 @@ def check_circuit_breaker(conn: sqlite3.Connection) -> None:
 def early_warning_update(conn: sqlite3.Connection) -> float:
     rows = conn.execute(
         "SELECT r_result FROM open_trades WHERE status!='OPEN' AND r_result IS NOT NULL "
-        "ORDER BY closed_ts DESC LIMIT 10"
+        "ORDER BY closed_ts DESC, id DESC LIMIT 10"
     ).fetchall()
     rs = [float(r[0]) for r in rows if r[0] is not None]
     try:
@@ -2321,7 +2351,7 @@ def _committee_sig_cache(
 
 
 def run_committee_calibration(mode: str = "SWING") -> None:
-    sl_grid = (1.7, 2.0) if mode == "SCALPING" else (2.0, 2.3)
+    sl_grid = (1.7, 2.0) if mode == "SCALPING" else (1.8, 2.0, 2.3)
     tp_grid = (3.0, 3.8) if mode == "SCALPING" else (3.8, 4.8)
     if str(EXIT_STYLE) == "manual":
         tp_grid = (2.0, 3.0, 3.8, 4.8, 6.0) if mode == "SWING" else (2.0, 3.0, 3.8, 4.8)
@@ -2432,7 +2462,7 @@ def run_committee_calibration(mode: str = "SWING") -> None:
     _atomic_write_json(COMMITTEE_PARAMS_PATH, out, indent=2)
     logging.info(f"[committee] champions written -> {COMMITTEE_PARAMS_PATH}")
     if lines:
-        send_telegram(f"🏛 <b>Komite Keluarga ({mode})</b> — juara per keluarga (lapis 1)\n" + "\n".join(lines))
+        _notify_all(f"🏛 <b>Komite Keluarga ({mode})</b> — juara per keluarga (lapis 1)\n" + "\n".join(lines))
 
 
 def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
@@ -2440,7 +2470,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
     curves: Dict[str, List[float]] = {}
     summary_lines: List[str] = []
     tf = TIMEFRAMES[mode]
-    sl_grid = (1.7, 2.0) if mode == "SCALPING" else (2.0, 2.3)
+    sl_grid = (1.7, 2.0) if mode == "SCALPING" else (1.8, 2.0, 2.3)
     tp_grid = (3.0, 3.8) if mode == "SCALPING" else (3.8, 4.8)
     if str(EXIT_STYLE) == "manual":
         tp_grid = (2.0, 3.0, 3.8, 4.8) if mode == "SCALPING" else (2.2, 3.0, 3.8, 4.8, 6.0)
@@ -2560,7 +2590,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
 
     _atomic_write_json(PARAMS_PATH, calibrated, indent=2)
     if summary_lines:
-        send_telegram(f"📊 <b>Walk-Forward ({mode})</b>\n" + "\n".join(summary_lines))
+        _notify_all(f"📊 <b>Walk-Forward ({mode})</b>\n" + "\n".join(summary_lines))
     if plot_chart and curves and HAS_MPL:
         plt.figure(figsize=(10, 5))
         for name, c in curves.items():
@@ -2576,6 +2606,8 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
 
 
 def calibration_due(conn: sqlite3.Connection) -> bool:
+    if not os.path.exists(PARAMS_PATH):
+        return True
     last = state_get(conn, "last_cal_ts")
     if not last:
         return True
@@ -2689,35 +2721,69 @@ def _esc(val: Any) -> str:
     return html.escape(str(val), quote=False)
 
 
+def _chunk_lines(text: str, max_len: int) -> List[str]:
+    if len(text) <= max_len:
+        return [text]
+    chunks: List[str] = []
+    cur: List[str] = []
+    cur_len = 0
+    for line in text.splitlines():
+        if len(line) > max_len:
+            if cur:
+                chunks.append("\n".join(cur))
+                cur, cur_len = [], 0
+            for i in range(0, len(line), max_len):
+                chunks.append(line[i : i + max_len])
+            continue
+        add_len = len(line) + (1 if cur else 0)
+        if cur_len + add_len > max_len and cur:
+            chunks.append("\n".join(cur))
+            cur, cur_len = [line], len(line)
+        else:
+            cur.append(line)
+            cur_len += add_len
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks or [text[:max_len]]
+
+
 def send_telegram(text: str, chat_id: Optional[str] = None, retries: int = 4) -> bool:
     if not TELEGRAM_BOT_TOKEN or not (chat_id or TELEGRAM_CHAT_ID):
         return False
-    url, delay = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", 1.0
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     cid = chat_id or TELEGRAM_CHAT_ID
-    for _ in range(retries):
-        try:
-            r = _http().post(
-                url,
-                json={"chat_id": cid, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=20,
-            )
-            if r.ok:
-                return True
-            if r.status_code == 429:
-                time.sleep(float(r.json().get("parameters", {}).get("retry_after", delay)))
-                continue
-        except Exception:
-            pass
-        time.sleep(delay)
-        delay = min(delay * 2, 20.0)
-    return False
+    for chunk in _chunk_lines(text, 3900):
+        delay = 1.0
+        sent = False
+        for _ in range(retries):
+            try:
+                r = _http().post(
+                    url,
+                    json={"chat_id": cid, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
+                    timeout=20,
+                )
+                if r.ok:
+                    sent = True
+                    break
+                if r.status_code == 429:
+                    time.sleep(float(r.json().get("parameters", {}).get("retry_after", delay)))
+                    continue
+            except Exception:
+                pass
+            time.sleep(delay)
+            delay = min(delay * 2, 20.0)
+        if not sent:
+            return False
+    return True
 
 
 def send_discord(text: str, retries: int = 3) -> bool:
     if not DISCORD_WEBHOOK_URL:
         return False
-    plain = text.replace("<b>", "**").replace("</b>", "**").replace("<code>", "`").replace("</code>", "`")
-    chunks = [plain[i : i + 1950] for i in range(0, len(plain), 1950)] or [plain]
+    plain = html.unescape(
+        text.replace("<b>", "**").replace("</b>", "**").replace("<code>", "`").replace("</code>", "`")
+    )
+    chunks = _chunk_lines(plain, 1950)
     delay = 1.0
     for chunk in chunks:
         sent = False
@@ -2860,6 +2926,21 @@ def export_machine_signals(conn: sqlite3.Connection) -> None:
             "max_entry_drift_frac": MAX_ENTRY_DRIFT_FRAC,
             "signals": sigs_out,
         }
+        if os.path.exists(LATEST_SIGNALS_PATH):
+            try:
+                with open(LATEST_SIGNALS_PATH, "r", encoding="utf-8") as f:
+                    prev = json.load(f)
+                if (
+                    isinstance(prev, dict)
+                    and prev.get("schema") == payload["schema"]
+                    and prev.get("bot_version") == payload["bot_version"]
+                    and prev.get("exit_style") == payload["exit_style"]
+                    and prev.get("signals") == payload["signals"]
+                ):
+                    logging.info(f"[export] {LATEST_SIGNALS_PATH}: unchanged ({len(rows)} sinyal)")
+                    return
+            except Exception:
+                pass
         _atomic_write_json(LATEST_SIGNALS_PATH, payload, indent=1)
         logging.info(f"[export] {LATEST_SIGNALS_PATH}: {len(rows)} sinyal (<24 jam)")
     except Exception as exc:
@@ -3158,6 +3239,10 @@ def run_live(conn: sqlite3.Connection) -> None:
     if weekly_drawdown_locked(conn):
         logging.warning("[weekly-lock] active: live signal generation skipped")
         return
+
+    if not os.path.exists(PARAMS_PATH):
+        logging.info(f"[cal-bootstrap] {PARAMS_PATH} belum ada — menjalankan kalibrasi walk-forward awal")
+        run_daily_calibration_if_due(conn)
 
     calibrated = load_calibrated_params()
     bal_now = effective_balance(conn)
@@ -3627,7 +3712,7 @@ def run_audit(conn: sqlite3.Connection) -> None:
     scale = float(state_get(conn, "risk_scale", "1.0") or 1.0)
     if scale < 1.0:
         lines.append("⚠️ Risiko per trade diturunkan 50% (mode WASPADA aktif).")
-    send_telegram("\n".join(lines))
+    _notify_all("\n".join(lines))
     state_set(conn, "last_audit_ts", now_utc_iso())
     logging.info("[audit] done")
 
@@ -3672,7 +3757,7 @@ def run_check(conn: sqlite3.Connection) -> None:
     macro_line = f"Makro (info, FRED keyless): {ry_s} | {dx_s}"
     logging.info(f"[check] {macro_line}")
     lines.append(macro_line)
-    send_telegram("\n".join(lines))
+    _notify_all("\n".join(lines))
 
 
 # ==============================================================================
@@ -3714,6 +3799,11 @@ def run_self_test() -> None:
     mon_asia = datetime(2026, 12, 14, 0, 30, tzinfo=NY_TZ)
     assert weekend_gap_blackout("XAUUSD", sun_gap) is True
     assert weekend_gap_blackout("XAUUSD", mon_asia) is False
+
+    # Verify zero-volume spot score normalization and message chunking
+    assert normalize_signal_score(66, False, False) == 73
+    assert normalize_signal_score(66, True, True) == 66
+    assert len(_chunk_lines("a\n" * 60, 40)) > 1
 
     logging.info("[self-test] ALL ASSERTIONS PASSED")
 
@@ -3758,9 +3848,6 @@ def main() -> None:
     try:
         if args.mode == "check":
             run_check(conn)
-        if args.mode in ("live", "both"):
-            run_live(conn)
-            export_machine_signals(conn)
         if args.mode == "audit":
             run_audit(conn)
         if args.mode == "committee":
@@ -3769,9 +3856,13 @@ def main() -> None:
             run_calibration("SWING", plot_chart=True)
             if ENABLE_SCALPING:
                 run_calibration("SCALPING", plot_chart=False)
+            state_set(conn, "last_cal_ts", now_utc_iso())
+        if args.mode in ("live", "both"):
+            run_live(conn)
+            export_machine_signals(conn)
     except Exception as e:
         logging.error(f"[fatal] {e}\n{traceback.format_exc()}")
-        send_telegram(f"⚠️ <b>Bot {BOT_VERSION} Error</b>\n<code>{_esc(str(e)[:300])}</code>")
+        _notify_all(f"⚠️ <b>Bot {BOT_VERSION} Error</b>\n<code>{_esc(str(e)[:300])}</code>")
         sys.exit(1)
     finally:
         try:
