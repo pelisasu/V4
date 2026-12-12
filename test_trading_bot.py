@@ -138,6 +138,91 @@ class ForensicHardeningTests(unittest.TestCase):
         self.assertEqual(reason, "portfolio")
         conn.close()
 
+    def test_fetch_pair_locked_prefers_deep_history_over_short_feed(self) -> None:
+        class FakeDf:
+            def __init__(self, n: int) -> None:
+                self._n = n
+
+            def __len__(self) -> int:
+                return self._n
+
+        orig_fetch = bot._fetch_from_src
+        try:
+            def fake_fetch(src, instrument, mode, history, min_bars_override=None):
+                if src["name"] == "twelvedata_xau":
+                    return FakeDf(450), FakeDf(1799)
+                if src["name"] == "binance_paxg":
+                    return FakeDf(1250), FakeDf(5000)
+                return None, None
+
+            bot._fetch_from_src = fake_fetch  # type: ignore[assignment]
+            _, df_ent_hist, src_hist = bot.fetch_pair_locked("XAUUSD", "SWING", history=True)
+            self.assertEqual(src_hist, "binance_paxg:PAXGUSDT")
+            self.assertEqual(len(df_ent_hist), 5000)
+
+            _, df_ent_live, src_live = bot.fetch_pair_locked("XAUUSD", "SWING", history=False)
+            self.assertEqual(src_live, "twelvedata_xau:XAU/USD")
+            self.assertEqual(len(df_ent_live), 1799)
+        finally:
+            bot._fetch_from_src = orig_fetch  # type: ignore[assignment]
+
+    def test_min_oos_trades_allows_high_quality_19_trade_setup(self) -> None:
+        self.assertLessEqual(bot.GLOBAL["bt_min_oos_trades"], 12)
+
+    def test_zero_volume_score_normalization_and_chunking(self) -> None:
+        # 66/90 on zero-volume spot XAU/USD scales fairly to 73/100; full-volume stays 66.
+        self.assertEqual(bot.normalize_signal_score(66, False, False), 73)
+        self.assertEqual(bot.normalize_signal_score(90, False, False), 100)
+        self.assertEqual(bot.normalize_signal_score(66, True, True), 66)
+        self.assertEqual(bot.normalize_signal_score(0, False, False), 0)
+
+        chunks = bot._chunk_lines("\n".join(f"line-{i}" for i in range(40)), 50)
+        self.assertGreater(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 50 for c in chunks))
+
+    def test_export_machine_signals_idempotent_when_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sig_path = os.path.join(tmp, "latest_signals.json")
+            conn = sqlite3.connect(":memory:")
+            bot.db_init(conn)
+            orig = bot.LATEST_SIGNALS_PATH
+            try:
+                bot.LATEST_SIGNALS_PATH = sig_path
+                bot.export_machine_signals(conn)
+                self.assertTrue(os.path.exists(sig_path))
+                first_mtime = os.path.getmtime(sig_path)
+                # Ensure identical payload skips rewriting timestamp-only diffs
+                bot.export_machine_signals(conn)
+                self.assertEqual(os.path.getmtime(sig_path), first_mtime)
+            finally:
+                bot.LATEST_SIGNALS_PATH = orig
+                conn.close()
+
+    def test_circuit_breaker_deterministic_same_second_tiebreak(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        bot.db_init(conn)
+        ts_same = "2026-12-12T10:00:00Z"
+        # Older losing trade, then newer winning trade closed in the exact same second (higher id wins).
+        conn.execute(
+            "INSERT INTO open_trades(opened_ts,instrument,mode,direction,entry,initial_sl,sl,tp1,tp2,tp3,lot,risk_usd,status,closed_ts,r_result) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts_same, "XAUUSD", "SWING", "BUY", 2650, 2635, 2635, 2665, 2680, 2700, 0.05, 75.0, "CLOSED_SL", ts_same, -1.0),
+        )
+        conn.execute(
+            "INSERT INTO open_trades(opened_ts,instrument,mode,direction,entry,initial_sl,sl,tp1,tp2,tp3,lot,risk_usd,status,closed_ts,r_result) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts_same, "BTCUSD", "SWING", "BUY", 90000, 88000, 88000, 92000, 94000, 96000, 0.04, 75.0, "CLOSED_SL", ts_same, -1.0),
+        )
+        conn.execute(
+            "INSERT INTO open_trades(opened_ts,instrument,mode,direction,entry,initial_sl,sl,tp1,tp2,tp3,lot,risk_usd,status,closed_ts,r_result) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts_same, "ETHUSD", "SWING", "BUY", 3000, 2900, 2900, 3100, 3200, 3300, 0.5, 75.0, "CLOSED_TP2", ts_same, 2.0),
+        )
+        conn.commit()
+        bot.check_circuit_breaker(conn)
+        self.assertFalse(bot.hibernation_active(conn))
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
