@@ -91,6 +91,8 @@ jobs:
             echo "cli_mode=audit" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "pull_request" ]; then
             echo "cli_mode=self-test" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "cli_mode=both" >> "$GITHUB_OUTPUT"
           else
             echo "cli_mode=live" >> "$GITHUB_OUTPUT"
           fi
