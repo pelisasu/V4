@@ -47,7 +47,6 @@ concurrency:
 
 jobs:
   trading-bot:
-    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(bot): update state')
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -192,4 +191,3 @@ jobs:
             bot/backtest_performance_v4_2.png
             bot/latest_signals.json
             bot/calibrated_params_v4_2.json
-
