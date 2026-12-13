@@ -59,7 +59,7 @@ except Exception:
 # ==============================================================================
 # CENTRAL CONFIG
 # ==============================================================================
-BOT_VERSION = "v5.0.0-grandmaster"
+BOT_VERSION = "v5.1.0-mentor"
 
 DB_PATH     = os.getenv("BOT_DB_PATH", "trading_signals_v4_2.db")
 PARAMS_PATH = os.getenv("BOT_PARAMS_PATH", "calibrated_params_v4_2.json")
@@ -110,6 +110,8 @@ _NEWS_FALLBACK: Dict[str, Any] = {"mode": "unknown", "age_h": 0.0}
 _MICRO_CACHE: Dict[str, Dict[str, Any]] = {}
 _FRED_CACHE: Dict[str, Tuple[float, List[Tuple[str, float]]]] = {}
 _DXY_CACHE: Dict[str, Any] = {}
+_BTC_CACHE: Dict[str, Any] = {}
+_TD_BAD_SYMBOLS: set = set()
 _state_conn_ref: Dict[str, Any] = {}
 
 GLOBAL: Dict[str, Any] = {
@@ -355,7 +357,7 @@ def market_open(
         if for_monitoring:
             return _cme_futures_open(ny)
         if mode == "SWING":
-            return (wd < 5) and (8 * 60 <= mins <= 16 * 60)
+            return (wd < 5) and (9 * 60 + 30 <= mins <= 15 * 60 + 45)
         return (wd < 5) and (9 * 60 + 30 <= mins < 16 * 60)
 
     if kind == "commodity":
@@ -702,37 +704,61 @@ def fetch_yf(symbol: str, interval: str, period: str, min_bars: int) -> Optional
 
 
 def fetch_twelvedata(symbol: str, interval: str, outputsize: int, min_bars: int) -> Optional[Any]:
-    if not TWELVEDATA_API_KEY or not HAS_DATA_LIBS:
+    if not TWELVEDATA_API_KEY or not HAS_DATA_LIBS or symbol in _TD_BAD_SYMBOLS:
         return None
     iv_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day"}
     td_iv = iv_map.get(interval)
     if not td_iv:
         return None
+    max_pages = max(1, min(3, math.ceil(float(outputsize) / 5000.0)))
+    per_page = min(int(outputsize), 5000)
+    end_date_str: Optional[str] = None
+    all_rows: List[Dict[str, Any]] = []
     try:
-        r = requests.get(
-            "https://api.twelvedata.com/time_series",
-            params={
-                "symbol": symbol, "interval": td_iv, "outputsize": min(outputsize, 5000),
+        for page in range(max_pages):
+            params: Dict[str, Any] = {
+                "symbol": symbol, "interval": td_iv, "outputsize": per_page,
                 "timezone": "UTC", "apikey": TWELVEDATA_API_KEY,
-            },
-            timeout=15,
-        )
-        if not r.ok:
-            return None
-        payload = r.json()
-        values = payload.get("values")
-        if not isinstance(values, list) or len(values) < min_bars:
-            return None
-        rows = [
-            {
-                "ts": pd.Timestamp(v["datetime"], tz="UTC"),
-                "Open": float(v["open"]), "High": float(v["high"]),
-                "Low": float(v["low"]), "Close": float(v["close"]),
-                "Volume": float(v.get("volume") or 0.0),
             }
-            for v in values
-        ]
-        df = pd.DataFrame(rows).set_index("ts").sort_index()
+            if end_date_str:
+                params["end_date"] = end_date_str
+            payload = None
+            for attempt in range(2):
+                r = requests.get("https://api.twelvedata.com/time_series", params=params, timeout=18)
+                if r.status_code == 429:
+                    time.sleep(2.5 if attempt == 0 else 0.2)
+                    continue
+                if r.ok:
+                    payload = r.json()
+                break
+            if not isinstance(payload, dict):
+                break
+            if payload.get("status") == "error":
+                msg_err = str(payload.get("message", "")).lower()
+                if any(k in msg_err for k in ("plan", "grow", "pro", "not available", "invalid", "not found")):
+                    _TD_BAD_SYMBOLS.add(symbol)
+                break
+            values = payload.get("values")
+            if not isinstance(values, list) or not values:
+                break
+            page_rows = [
+                {
+                    "ts": pd.Timestamp(v["datetime"], tz="UTC"),
+                    "Open": float(v["open"]), "High": float(v["high"]),
+                    "Low": float(v["low"]), "Close": float(v["close"]),
+                    "Volume": float(v.get("volume") or 0.0),
+                }
+                for v in values
+            ]
+            all_rows.extend(page_rows)
+            if len(all_rows) >= outputsize or len(values) < 4500 or page + 1 >= max_pages:
+                break
+            oldest_ts = min(r_["ts"] for r_ in page_rows) - pd.Timedelta(seconds=1)
+            end_date_str = oldest_ts.strftime("%Y-%m-%d %H:%M:%S")
+            time.sleep(0.35)
+        if len(all_rows) < min_bars:
+            return None
+        df = pd.DataFrame(all_rows).set_index("ts").sort_index()
         df = df[~df.index.duplicated(keep="last")]
         return df if len(df) >= min_bars else None
     except Exception:
@@ -936,12 +962,12 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (500 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else tf["min_bars_htf"]
         if src["type"] == "twelvedata":
-            df_ent = fetch_twelvedata(src["symbol"], "1h", 5000 if history else 400, min_ent)
+            df_ent = fetch_twelvedata(src["symbol"], "1h", 10000 if history else 400, min_ent)
         elif src["type"] == "yfinance":
             p_ent = "720d" if history else ("15d" if min_bars_override else tf["period_entry"])
             df_ent = fetch_yf(src["symbol"], "1h", p_ent, min_ent)
         elif src["type"] == "coinbase":
-            b_ent = 20 if history else (1 if min_bars_override else 4)
+            b_ent = 30 if history else (1 if min_bars_override else 4)
             df_ent = fetch_coinbase(src["symbol"], 3600, min_ent, max_batches=b_ent)
         elif src["type"] == "paxg":
             tgt = max(min_ent, 5000) if history else min_ent
@@ -978,8 +1004,13 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (450 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else (220 if history else tf["min_bars_htf"])
         if src["type"] == "twelvedata":
-            df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 2500 if history else 300, min_htf)
-            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 5000 if history else 350, min_ent)
+            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 10000 if history else 350, min_ent)
+            if df_ent is not None and history:
+                df_htf = resample_ohlcv(df_ent, tf["htf_sec"])
+            else:
+                df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 300, min_htf)
+                if df_htf is None and df_ent is not None:
+                    df_htf = resample_ohlcv(df_ent, tf["htf_sec"])
         elif src["type"] == "yfinance":
             p_htf = "720d" if history else tf["period_htf"]
             p_ent = "59d" if history else tf["period_entry"]
@@ -989,8 +1020,8 @@ def _fetch_from_src(
             g_htf = COINBASE_GRAN.get(tf["htf"])
             g_ent = COINBASE_GRAN.get(tf["entry"])
             if g_htf and g_ent:
-                df_htf = fetch_coinbase(src["symbol"], g_htf, min_htf, max_batches=8 if history else (1 if min_bars_override else 2))
-                df_ent = fetch_coinbase(src["symbol"], g_ent, min_ent, max_batches=20 if history else (1 if min_bars_override else 2))
+                df_htf = fetch_coinbase(src["symbol"], g_htf, min_htf, max_batches=10 if history else (1 if min_bars_override else 2))
+                df_ent = fetch_coinbase(src["symbol"], g_ent, min_ent, max_batches=28 if history else (1 if min_bars_override else 2))
         df_htf = sanitize_and_drop_unclosed(df_htf, tf["htf"], tf["htf_sec"], min_htf, instrument, check_stale)
         df_ent = sanitize_and_drop_unclosed(df_ent, tf["entry"], tf["entry_sec"], min_ent, instrument, check_stale)
 
@@ -1245,6 +1276,41 @@ def _dxy_intraday_impulse(ttl_sec: float = 900.0) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _btc_intraday_impulse(ttl_sec: float = 600.0) -> Optional[Dict[str, Any]]:
+    """Evaluasi momentum leader BTCUSD 1h (gratis via Coinbase) sebagai konfluensi ETHUSD."""
+    if not HAS_DATA_LIBS:
+        return None
+    now_s = time.time()
+    cached = _BTC_CACHE.get("1h")
+    if cached and (now_s - float(cached.get("ts", 0.0))) < ttl_sec:
+        return cached.get("data")
+    df = fetch_coinbase("BTC-USD", 3600, 60, max_batches=1)
+    if df is None:
+        _BTC_CACHE["1h"] = {"ts": now_s, "data": None}
+        return None
+    try:
+        df = compute_indicators(df)
+        c = float(df["Close"].iloc[-1])
+        e20 = float(df["ema20"].iloc[-1])
+        e50 = float(df["ema50"].iloc[-1])
+        atr = float(df["atr14"].iloc[-1])
+        adx = float(df["adx14"].iloc[-1])
+        if not (math.isfinite(c) and math.isfinite(e20) and math.isfinite(e50) and math.isfinite(atr) and atr > 0):
+            return None
+        z = (c - e20) / atr
+        if c > e20 > e50:
+            trend = "BULL"
+        elif c < e20 < e50:
+            trend = "BEAR"
+        else:
+            trend = "NEUTRAL"
+        res = {"trend": trend, "z": round(z, 2), "adx": round(adx, 1), "close": round(c, 1)}
+        _BTC_CACHE["1h"] = {"ts": now_s, "data": res}
+        return res
+    except Exception:
+        return None
+
+
 def evaluate_bar_pair_arrays(
     htf_a: Dict[str, Any], htf_sh: Any, htf_sl: Any, htf_idx: int,
     ent_a: Dict[str, Any], ent_idx: int, threshold: int,
@@ -1349,71 +1415,23 @@ def evaluate_bar_pair_arrays(
 
     bull_pb = (
         regime == "TREND" and htf_trend == 1 and hc > he50 and he50 > he200 and pdi > mdi
-        and ee20 > ee50 and slope > 0 and el <= ee20 + 0.25 * atr
+        and ee20 > ee50 and slope > 0
+        and (ee50 - 0.35 * atr <= el <= ee20 + 0.25 * atr)
         and ec > ee20 and ec > eo and close_pos >= 0.62 and body_ratio >= 0.40
-        and (up_wick_r <= max_wick) and 42.0 <= rsi <= 65.0
+        and (up_wick_r <= max_wick) and 40.0 <= rsi <= 65.0
     )
     bear_pb = (
         regime == "TREND" and htf_trend == -1 and hc < he50 and he50 < he200 and mdi > pdi
-        and ee20 < ee50 and slope < 0 and eh >= ee20 - 0.25 * atr
+        and ee20 < ee50 and slope < 0
+        and (ee20 - 0.25 * atr <= eh <= ee50 + 0.35 * atr)
         and ec < ee20 and ec < eo and close_pos <= 0.38 and body_ratio >= 0.40
-        and (lo_wick_r <= max_wick) and 35.0 <= rsi <= 58.0
+        and (lo_wick_r <= max_wick) and 35.0 <= rsi <= 60.0
     )
 
     bos_buy = _fresh_bos_bars_ago_v4(htf_a, htf_sh, htf_sl, htf_idx, "BUY")
     bos_sell = _fresh_bos_bars_ago_v4(htf_a, htf_sh, htf_sl, htf_idx, "SELL")
 
-    sb = ss = 0
-    if htf_trend == 1 and hc > he50:
-        sb += 18
-    elif htf_trend == 1:
-        sb += 8
-    if htf_trend == -1 and hc < he50:
-        ss += 18
-    elif htf_trend == -1:
-        ss += 8
-
-    if hc > he200 and he50 > he200:
-        sb += 18
-    elif hc > he200:
-        sb += 10
-    if hc < he200 and he50 < he200:
-        ss += 18
-    elif hc < he200:
-        ss += 10
-
-    if bull_brk or bull_pb:
-        sb += 24
-    if bear_brk or bear_pb:
-        ss += 24
-
-    if bos_buy is not None:
-        sb += 10 if bos_buy <= 6 else 6
-    if bos_sell is not None:
-        ss += 10 if bos_sell <= 6 else 6
-
-    if pdi > mdi:
-        sb += 12 if regime == "TREND" else 6
-    if mdi > pdi:
-        ss += 12 if regime == "TREND" else 6
-
-    if ec > ee20 and slope > 0:
-        sb += 8
-    if ec < ee20 and slope < 0:
-        ss += 8
-
-    if vwap_ok:
-        if ec >= vwap and vwap_z <= 1.8:
-            sb += 5
-        if ec <= vwap and vwap_z >= -1.8:
-            ss += 5
-
-    if (bull_brk or bull_pb) and has_vol and vol_ratio >= 1.25:
-        sb += 5
-    if (bear_brk or bear_pb) and has_vol and vol_ratio >= 1.25:
-        ss += 5
-
-    # Paritas 5-Lapis (Sweep+Reclaim LTF & Order Block HTF tanpa lookahead)
+    # Paritas 5-Lapis (Sweep+Reclaim LTF & Order Block HTF kausal tanpa lookahead)
     bull_sweep = (
         ent_idx >= 12
         and el < float(np.min(ent_a["Low"][ent_idx - 10 : ent_idx]))
@@ -1440,9 +1458,87 @@ def evaluate_bar_pair_arrays(
                 if float(np.max(htf_a["Close"][_k + 1 : htf_idx + 1])) <= _h:
                     bear_ob = (_l, _h)
 
-    if (bull_brk or bull_pb) and (bull_sweep or (bull_ob is not None and bull_ob[0] - 0.3 * htf_atr <= el <= bull_ob[1] + 0.3 * htf_atr)):
+    in_bull_ob = bull_ob is not None and (bull_ob[0] - 0.35 * htf_atr <= el <= bull_ob[1] + 0.35 * htf_atr)
+    in_bear_ob = bear_ob is not None and (bear_ob[0] - 0.35 * htf_atr <= eh <= bear_ob[1] + 0.35 * htf_atr)
+
+    bull_ob_sweep = (
+        regime == "TREND" and htf_trend == 1 and hc > he50 and he50 > he200 and pdi > mdi
+        and bull_sweep and (in_bull_ob or el <= ee50 + 0.20 * atr)
+        and ec > ee50 and body_ratio >= 0.42 and (up_wick_r <= max_wick) and 38.0 <= rsi <= 66.0
+    )
+    bear_ob_sweep = (
+        regime == "TREND" and htf_trend == -1 and hc < he50 and he50 < he200 and mdi > pdi
+        and bear_sweep and (in_bear_ob or eh >= ee50 - 0.20 * atr)
+        and ec < ee50 and body_ratio >= 0.42 and (lo_wick_r <= max_wick) and 34.0 <= rsi <= 62.0
+    )
+
+    sb = ss = 0
+    if htf_trend == 1 and hc > he50:
+        sb += 18
+    elif htf_trend == 1:
+        sb += 8
+    if htf_trend == -1 and hc < he50:
+        ss += 18
+    elif htf_trend == -1:
+        ss += 8
+
+    if hc > he200 and he50 > he200:
+        sb += 18
+    elif hc > he200:
+        sb += 10
+    if hc < he200 and he50 < he200:
+        ss += 18
+    elif hc < he200:
+        ss += 10
+
+    if bull_brk or bull_pb or bull_ob_sweep:
+        sb += 24
+    if bear_brk or bear_pb or bear_ob_sweep:
+        ss += 24
+
+    if bos_buy is not None:
+        sb += 10 if bos_buy <= 6 else 6
+    if bos_sell is not None:
+        ss += 10 if bos_sell <= 6 else 6
+
+    if pdi > mdi:
+        sb += 12 if regime == "TREND" else 6
+    if mdi > pdi:
+        ss += 12 if regime == "TREND" else 6
+
+    if ec > ee20 and slope > 0:
+        sb += 8
+    if ec < ee20 and slope < 0:
+        ss += 8
+
+    if vwap_ok:
+        if ec >= vwap and vwap_z <= 1.8:
+            sb += 5
+        if ec <= vwap and vwap_z >= -1.8:
+            ss += 5
+
+    if (bull_brk or bull_pb or bull_ob_sweep) and has_vol and vol_ratio >= 1.25:
+        sb += 5
+    if (bear_brk or bear_pb or bear_ob_sweep) and has_vol and vol_ratio >= 1.25:
+        ss += 5
+
+    # Alignment slope makro HTF EMA50 (proksi tren D1/12h kausal tanpa extra fetch)
+    if htf_idx >= 86:
+        he50_prev = float(htf_a["ema50"][htf_idx - 6])
+        if math.isfinite(he50_prev):
+            he50_chg_atr = (he50 - he50_prev) / max(htf_atr, 1e-9)
+            if he50_chg_atr >= 0.15 and hc > he50 > he200:
+                sb += 5
+            elif he50_chg_atr <= -0.35:
+                sb -= 6
+            if he50_chg_atr <= -0.15 and hc < he50 < he200:
+                ss += 5
+            elif he50_chg_atr >= 0.35:
+                ss -= 6
+
+    if (bull_brk or bull_pb or bull_ob_sweep) and (bull_sweep or in_bull_ob):
         sb += 6
-    if (bear_brk or bear_pb) and (bear_sweep or (bear_ob is not None and bear_ob[0] - 0.3 * htf_atr <= eh <= bear_ob[1] + 0.3 * htf_atr)):
+    if (bear_brk or bear_pb or bear_ob_sweep) and (bear_sweep or in_bear_ob):
         ss += 6
 
     hu = _hurst_exponent(ent_a["Close"][max(0, ent_idx - 299) : ent_idx + 1]) if compute_diag else None
@@ -1458,9 +1554,17 @@ def evaluate_bar_pair_arrays(
 
     setup_name: Optional[str] = None
     if direction == "BUY":
-        setup_name = "BREAKOUT" if bull_brk else ("PULLBACK_SWEEP" if (bull_pb and bull_sweep) else ("PULLBACK" if bull_pb else None))
+        setup_name = (
+            "BREAKOUT" if bull_brk
+            else ("OB_SWEEP_RECLAIM" if bull_ob_sweep
+                  else ("PULLBACK_SWEEP" if (bull_pb and bull_sweep) else ("PULLBACK" if bull_pb else None)))
+        )
     else:
-        setup_name = "BREAKOUT" if bear_brk else ("PULLBACK_SWEEP" if (bear_pb and bear_sweep) else ("PULLBACK" if bear_pb else None))
+        setup_name = (
+            "BREAKOUT" if bear_brk
+            else ("OB_SWEEP_RECLAIM" if bear_ob_sweep
+                  else ("PULLBACK_SWEEP" if (bear_pb and bear_sweep) else ("PULLBACK" if bear_pb else None)))
+        )
 
     if setup_name is None:
         return None, f"{diag} (no breakout/pullback)"
@@ -2113,6 +2217,21 @@ def evaluate_signal(
 
     xau_5layer: Optional[Dict[str, Any]] = None
     dxy_macro: Optional[Dict[str, Any]] = None
+    btc_macro: Optional[Dict[str, Any]] = None
+    if instrument == "ETHUSD":
+        try:
+            btc_macro = _btc_intraday_impulse()
+            if btc_macro is not None:
+                _btc_bear = btc_macro["trend"] == "BEAR" and btc_macro["adx"] >= 20.0
+                _btc_bull = btc_macro["trend"] == "BULL" and btc_macro["adx"] >= 20.0
+                if ((direction == "BUY" and _btc_bear) or (direction == "SELL" and _btc_bull)) and score < max(threshold + 8, 76):
+                    logging.info(
+                        f"[eval] {instrument} {mode} | skip: ETH berlawanan leader BTC 1h ({btc_macro['trend']} adx={btc_macro['adx']})"
+                    )
+                    note_reject("macro")
+                    return None
+        except Exception:
+            pass
     if instrument == "XAUUSD":
         try:
             dxy_macro = _dxy_intraday_impulse()
@@ -2204,6 +2323,8 @@ def evaluate_signal(
         sig_payload["xau_5layer"] = xau_5layer
     if dxy_macro is not None:
         sig_payload["dxy_macro"] = dxy_macro
+    if btc_macro is not None:
+        sig_payload["btc_macro"] = btc_macro
     if not validate_price_order(sig_payload):
         logging.error(f"[eval] {instrument} {mode} | price-order invariant violated - signal dropped")
         note_reject("invariant")
@@ -2640,7 +2761,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
     curves: Dict[str, List[float]] = {}
     summary_lines: List[str] = []
     tf = TIMEFRAMES[mode]
-    sl_grid = (1.7, 2.0) if mode == "SCALPING" else (2.0, 2.3)
+    sl_grid = (1.7, 2.0, 2.3) if mode == "SCALPING" else (2.0, 2.3, 2.6)
     tp_grid = (3.0, 3.8) if mode == "SCALPING" else (3.8, 4.8)
     if str(EXIT_STYLE) == "manual":
         tp_grid = (2.0, 3.0, 3.8, 4.8) if mode == "SCALPING" else (2.2, 3.0, 3.8, 4.8, 6.0)
@@ -2663,12 +2784,19 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
         n_ent = len(df_ent)
         usable = n_ent - 80
 
-        if n_ent >= 5500:
+        if n_ent >= 7000:
             folds = [
                 (80 + int(usable * 0.500), 80 + int(usable * 0.625)),
                 (80 + int(usable * 0.625), 80 + int(usable * 0.750)),
                 (80 + int(usable * 0.750), 80 + int(usable * 0.875)),
                 (80 + int(usable * 0.875), n_ent),
+            ]
+            min_passes_req = 2
+        elif n_ent >= 4000:
+            folds = [
+                (80 + int(usable * 0.450), 80 + int(usable * 0.633)),
+                (80 + int(usable * 0.633), 80 + int(usable * 0.816)),
+                (80 + int(usable * 0.816), n_ent),
             ]
             min_passes_req = 2
         else:
@@ -2680,7 +2808,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
 
         sig_caches = {
             th: precompute_signals_for_threshold(htf_a, htf_sh, htf_sl, htf_close_ts, ent_a, ent_close_ts, ent_dts, inst, mode, th)
-            for th in (66, 70)
+            for th in (66, 70, 74)
         }
 
         oos_passes = 0
@@ -2702,7 +2830,8 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
             latest_pick = (th, slm, tpm)
             oos_r = backtest_mtf_fast(ent_a, ent_open_ts, sig_caches[th], inst, mode, slm, tpm, min_trades=1, start_idx=is_end, end_idx=oos_end)
             stitched_oos_r.extend(oos_r["trades_r"])
-            if oos_r["trades"] >= 2 and oos_r["profit_factor"] >= 0.98 and oos_r["max_dd"] <= 0.25:
+            _fold_single_win = (oos_r["trades"] == 1 and len(oos_r["trades_r"]) == 1 and oos_r["trades_r"][0] > 0)
+            if ((oos_r["trades"] >= 2 and oos_r["profit_factor"] >= 0.98) or _fold_single_win) and oos_r["max_dd"] <= 0.25:
                 oos_passes += 1
 
         oos_gw = sum(r for r in stitched_oos_r if r > 0)
@@ -2729,8 +2858,16 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
             if (stitched_oos_pf >= 1.35 and mc_prob >= 0.70 and stress_pf >= 1.10)
             else int(GLOBAL["bt_min_oos_trades"])
         )
+        strong_stitched_oos = (
+            (oos_passes >= 1)
+            and (len(stitched_oos_r) >= 12)
+            and (stitched_oos_pf >= 1.65)
+            and (full_r["profit_factor"] >= 1.35)
+            and (mc_prob >= 0.85)
+            and (stress_pf >= 1.35)
+        )
         strict_pass = (
-            (oos_passes >= min_passes_req)
+            ((oos_passes >= min_passes_req) or strong_stitched_oos)
             and (len(stitched_oos_r) >= effective_min_oos)
             and (stitched_oos_pf >= 1.02)
             and (full_r["trades"] >= 8)
@@ -3053,18 +3190,29 @@ def format_signal_message(sig: Dict[str, Any]) -> str:
 
     tier_lbl = "🏆 TIER A+" if sig.get("tier") == "A+" else "✅ TIER A"
     dxy = sig.get("dxy_macro")
-    dxy_part = f" | DXY_1h: <code>{dxy['trend']}</code> (z={dxy['z']:+.1f})" if isinstance(dxy, dict) else ""
+    btc_m = sig.get("btc_macro")
+    macro_part = ""
+    if isinstance(dxy, dict):
+        macro_part = f" | DXY_1h: <code>{dxy['trend']}</code> (z={dxy['z']:+.1f})"
+    elif isinstance(btc_m, dict):
+        macro_part = f" | BTC_1h: <code>{btc_m['trend']}</code> (ADX {btc_m['adx']:.0f})"
+
+    _sl_dist = max(abs(float(sig["entry"]) - float(sig["sl"])), 1e-9)
+    _rr2 = abs(_t[1] - float(sig["entry"])) / _sl_dist
+    _be_px = (float(sig["entry"]) + 0.10 * _sl_dist) if sig["direction"] == "BUY" else (float(sig["entry"]) - 0.10 * _sl_dist)
+    be_hint = f"🛡 Opsi BE+ manual: jika sentuh TP1 <code>{_t[0]:.2f}</code> (+1R), geser SL ke <code>{_be_px:.2f}</code>."
 
     return (
         f"{badge} <b>{_esc(sig['instrument'])} | {_esc(sig['mode'])} | {_esc(sig['direction'])}</b> | <b>{tier_lbl}</b>\n"
-        f"Bar close: <code>{_esc(sig['bar_ts'])}</code> (UTC){wib_part} | Skor: <code>{sig['score']}/100</code>{dxy_part}\n"
-        f"Setup: <code>{_esc(sig['setup'])}</code> ({_esc(sig['regime'])})\n"
+        f"Bar close: <code>{_esc(sig['bar_ts'])}</code> (UTC){wib_part} | Skor: <code>{sig['score']}/100</code>{macro_part}\n"
+        f"Setup: <code>{_esc(sig['setup'])}</code> ({_esc(sig['regime'])}) | R:R <code>1:{_rr2:.1f}</code>\n"
         f"Entry (market): <code>{sig['entry']:.2f}</code> | Sumber data: <code>{_esc(sig['source'])}</code>\n"
         f"SL: <code>{sig['sl']:.2f}</code>\n"
         f"{tp_line}\n"
         f"Lot: <code>{sig['lot']:.2f}</code>{warn_txt} (${sig['risk_usd']:.0f}) | "
         f"ADX {sig['adx']:.1f} | RSI {sig['rsi']:.0f} | <code>{_esc(sig['bar_ts'][11:16])} UTC</code>\n"
         f"{style_note}\n"
+        f"{be_hint}\n"
         f"⚡ Eksekusi ≤15 mnt; skip jika geser >{int(MAX_ENTRY_DRIFT_FRAC*100)}% jarak SL; tanpa SL = tidak trade."
         + (f"\n{_exp_txt}" if _exp_txt else "")
         + _format_xau_5layer_telegram(sig)
