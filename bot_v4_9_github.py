@@ -11,6 +11,7 @@ CLI       : --mode live | --mode backtest | --mode both | --mode check |
 from __future__ import annotations
 
 import os
+import re
 import sys
 import html
 import json
