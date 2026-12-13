@@ -59,7 +59,7 @@ except Exception:
 # ==============================================================================
 # CENTRAL CONFIG
 # ==============================================================================
-BOT_VERSION = "v4.9.0-hardened"
+BOT_VERSION = "v5.0.0-grandmaster"
 
 DB_PATH     = os.getenv("BOT_DB_PATH", "trading_signals_v4_2.db")
 PARAMS_PATH = os.getenv("BOT_PARAMS_PATH", "calibrated_params_v4_2.json")
@@ -109,6 +109,7 @@ _NEWS_CACHE: Dict[str, Any] = {"ts": 0.0, "events": None}
 _NEWS_FALLBACK: Dict[str, Any] = {"mode": "unknown", "age_h": 0.0}
 _MICRO_CACHE: Dict[str, Dict[str, Any]] = {}
 _FRED_CACHE: Dict[str, Tuple[float, List[Tuple[str, float]]]] = {}
+_DXY_CACHE: Dict[str, Any] = {}
 _state_conn_ref: Dict[str, Any] = {}
 
 GLOBAL: Dict[str, Any] = {
@@ -1203,12 +1204,54 @@ def _fresh_bos_bars_ago_v4(
     return None
 
 
+def _dxy_intraday_impulse(ttl_sec: float = 900.0) -> Optional[Dict[str, Any]]:
+    """Evaluasi momentum DXY 1h intraday (keyless via yfinance DX-Y.NYB / fallback UUP) sebagai filter lintas-aset XAUUSD."""
+    if not HAS_DATA_LIBS:
+        return None
+    now_s = time.time()
+    cached = _DXY_CACHE.get("1h")
+    if cached and (now_s - float(cached.get("ts", 0.0))) < ttl_sec:
+        return cached.get("data")
+    df = None
+    src = "n/a"
+    for sym in ("DX-Y.NYB", "UUP"):
+        df = fetch_yf(sym, "1h", "10d", 40)
+        if df is not None and len(df) >= 40:
+            src = sym
+            break
+    if df is None:
+        _DXY_CACHE["1h"] = {"ts": now_s, "data": None}
+        return None
+    try:
+        df = compute_indicators(df)
+        c = float(df["Close"].iloc[-1])
+        e20 = float(df["ema20"].iloc[-1])
+        e50 = float(df["ema50"].iloc[-1])
+        atr = float(df["atr14"].iloc[-1])
+        rsi = float(df["rsi14"].iloc[-1])
+        if not (math.isfinite(c) and math.isfinite(e20) and math.isfinite(e50) and math.isfinite(atr) and atr > 0):
+            return None
+        z = (c - e20) / atr
+        if c > e20 > e50:
+            trend = "BULL"
+        elif c < e20 < e50:
+            trend = "BEAR"
+        else:
+            trend = "NEUTRAL"
+        res = {"trend": trend, "z": round(z, 2), "rsi": round(rsi, 1), "close": round(c, 3), "src": src}
+        _DXY_CACHE["1h"] = {"ts": now_s, "data": res}
+        return res
+    except Exception:
+        return None
+
+
 def evaluate_bar_pair_arrays(
     htf_a: Dict[str, Any], htf_sh: Any, htf_sl: Any, htf_idx: int,
     ent_a: Dict[str, Any], ent_idx: int, threshold: int,
     instrument: Optional[str] = None,
     live_spread_pts: Optional[float] = None,
     compute_diag: bool = True,
+    bar_dt: Optional[datetime] = None,
 ) -> Tuple[Optional[Tuple[str, int, str, str, Dict[str, float]]], str]:
     don_n = int(GLOBAL["donchian_bars"])
     if htf_idx < 80 or ent_idx < max(60, don_n + 1):
@@ -1249,6 +1292,10 @@ def evaluate_bar_pair_arrays(
         return None, f"regime={regime} (skip chop)"
     if adx < 18.0 or (math.isfinite(prev_adx) and adx < prev_adx - 3.0 and adx < 24.0):
         return None, f"adx_collapsing ({adx:.1f}<{prev_adx:.1f})"
+    if htf_idx >= 12:
+        _htf_rng12 = float(np.max(htf_a["High"][htf_idx - 11 : htf_idx + 1]) - np.min(htf_a["Low"][htf_idx - 11 : htf_idx + 1]))
+        if _htf_rng12 / max(htf_atr, 1e-9) < 2.0 and abs(he20 - he50) / max(htf_atr, 1e-9) < 0.25:
+            return None, "htf_tight_chop"
 
     htf_trend = 1 if he20 > he50 else -1
     eo = float(ent_a["Open"][ent_idx])
@@ -1367,6 +1414,38 @@ def evaluate_bar_pair_arrays(
     if (bear_brk or bear_pb) and has_vol and vol_ratio >= 1.25:
         ss += 5
 
+    # Paritas 5-Lapis (Sweep+Reclaim LTF & Order Block HTF tanpa lookahead)
+    bull_sweep = (
+        ent_idx >= 12
+        and el < float(np.min(ent_a["Low"][ent_idx - 10 : ent_idx]))
+        and ec > ee20 and ec > eo and close_pos >= 0.65
+    )
+    bear_sweep = (
+        ent_idx >= 12
+        and eh > float(np.max(ent_a["High"][ent_idx - 10 : ent_idx]))
+        and ec < ee20 and ec < eo and close_pos <= 0.35
+    )
+    bull_ob: Optional[Tuple[float, float]] = None
+    bear_ob: Optional[Tuple[float, float]] = None
+    if htf_idx >= 24:
+        for _k in range(htf_idx - 20, htf_idx - 1):
+            _o = float(htf_a["Open"][_k])
+            _h = float(htf_a["High"][_k])
+            _l = float(htf_a["Low"][_k])
+            _c = float(htf_a["Close"][_k])
+            _cn = float(htf_a["Close"][_k + 1])
+            if _c < _o and (_cn - _h) >= 0.8 * htf_atr:
+                if float(np.min(htf_a["Close"][_k + 1 : htf_idx + 1])) >= _l:
+                    bull_ob = (_l, _h)
+            elif _c > _o and (_l - _cn) >= 0.8 * htf_atr:
+                if float(np.max(htf_a["Close"][_k + 1 : htf_idx + 1])) <= _h:
+                    bear_ob = (_l, _h)
+
+    if (bull_brk or bull_pb) and (bull_sweep or (bull_ob is not None and bull_ob[0] - 0.3 * htf_atr <= el <= bull_ob[1] + 0.3 * htf_atr)):
+        sb += 6
+    if (bear_brk or bear_pb) and (bear_sweep or (bear_ob is not None and bear_ob[0] - 0.3 * htf_atr <= eh <= bear_ob[1] + 0.3 * htf_atr)):
+        ss += 6
+
     hu = _hurst_exponent(ent_a["Close"][max(0, ent_idx - 299) : ent_idx + 1]) if compute_diag else None
     hu_s = f"{hu:.2f}" if hu is not None else "n/a"
     diag = f"regime={regime} adx={adx:.1f} er={er:.2f} hu={hu_s} rsi={rsi:.1f} vwap_z={vwap_z:+.1f} sb={sb} ss={ss}"
@@ -1380,9 +1459,9 @@ def evaluate_bar_pair_arrays(
 
     setup_name: Optional[str] = None
     if direction == "BUY":
-        setup_name = "BREAKOUT" if bull_brk else ("PULLBACK" if bull_pb else None)
+        setup_name = "BREAKOUT" if bull_brk else ("PULLBACK_SWEEP" if (bull_pb and bull_sweep) else ("PULLBACK" if bull_pb else None))
     else:
-        setup_name = "BREAKOUT" if bear_brk else ("PULLBACK" if bear_pb else None)
+        setup_name = "BREAKOUT" if bear_brk else ("PULLBACK_SWEEP" if (bear_pb and bear_sweep) else ("PULLBACK" if bear_pb else None))
 
     if setup_name is None:
         return None, f"{diag} (no breakout/pullback)"
@@ -1396,6 +1475,19 @@ def evaluate_bar_pair_arrays(
         return None, f"{diag} (overextended BUY)"
     if direction == "SELL" and (rsi < GLOBAL["rsi_min_sell"] or mad_z < -GLOBAL["mad_z_max_abs"] or vwap_z < -GLOBAL["vwap_z_max_abs"]):
         return None, f"{diag} (overextended SELL)"
+
+    if instrument == "XAUUSD" and bar_dt is not None:
+        _utc_hr = bar_dt.astimezone(timezone.utc).hour
+        if _utc_hr < 7 or _utc_hr >= 19:
+            if setup_name == "BREAKOUT":
+                return None, f"{diag} (offpeak_no_breakout h={_utc_hr})"
+            if score < threshold + 4:
+                return None, f"{diag} (offpeak_low_score {score}<{threshold+4})"
+
+    if direction == "BUY" and bear_ob is not None and 0.0 < (bear_ob[0] - ec) < 0.65 * htf_atr:
+        return None, f"{diag} (blocked_by_bear_ob)"
+    if direction == "SELL" and bull_ob is not None and 0.0 < (ec - bull_ob[1]) < 0.65 * htf_atr:
+        return None, f"{diag} (blocked_by_bull_ob)"
 
     if direction == "BUY" and htf_sh[htf_idx] > ec:
         room = (float(htf_sh[htf_idx]) - ec) / max(atr, 1e-9)
@@ -1976,6 +2068,7 @@ def evaluate_signal(
     res, diag = evaluate_bar_pair_arrays(
         htf_a, htf_sh, htf_sl, htf_idx, ent_a, eval_idx, threshold,
         instrument=instrument, live_spread_pts=micro["spread_pts"],
+        bar_dt=df_ent.index[eval_idx].to_pydatetime(),
     )
 
     if res is None and mode == "SCALPING" and len(df_ent) >= 3:
@@ -1987,6 +2080,7 @@ def evaluate_signal(
                 res2, diag2 = evaluate_bar_pair_arrays(
                     htf_a, htf_sh, htf_sl, prev_htf_idx, ent_a, len(df_ent) - 2, threshold,
                     instrument=instrument, live_spread_pts=micro["spread_pts"],
+                    bar_dt=df_ent.index[-2].to_pydatetime(),
                 )
                 if res2 is not None:
                     c_now = float(ent_a["Close"][-1])
@@ -2029,7 +2123,22 @@ def evaluate_signal(
         tp3 = entry - tp3_mult * atr
 
     xau_5layer: Optional[Dict[str, Any]] = None
+    dxy_macro: Optional[Dict[str, Any]] = None
     if instrument == "XAUUSD":
+        try:
+            dxy_macro = _dxy_intraday_impulse()
+            if dxy_macro is not None:
+                _dxy_surge = dxy_macro["trend"] == "BULL" and dxy_macro["z"] >= 0.85 and dxy_macro["rsi"] >= 58.0
+                _dxy_crash = dxy_macro["trend"] == "BEAR" and dxy_macro["z"] <= -0.85 and dxy_macro["rsi"] <= 42.0
+                if (direction == "BUY" and _dxy_surge) or (direction == "SELL" and _dxy_crash):
+                    if setup_name == "BREAKOUT" or score < max(threshold + 10, 78):
+                        logging.info(
+                            f"[eval] {instrument} {mode} | skip: berlawanan DXY 1h ({dxy_macro['trend']} z={dxy_macro['z']:+.2f} rsi={dxy_macro['rsi']})"
+                        )
+                        note_reject("macro")
+                        return None
+        except Exception:
+            pass
         try:
             ry = _fred_last("DFII10", obs_lookback=6)
             if ry is not None:
@@ -2070,7 +2179,9 @@ def evaluate_signal(
         except Exception:
             pass
 
-    risk_pct = ACCOUNT["risk_pct_scalp"] if mode == "SCALPING" else ACCOUNT["risk_pct_swing"]
+    tier = "A+" if (score >= 82 and regime == "TREND" and (xau_5layer is None or xau_5layer.get("verdict") == "EKSEKUSI")) else "A"
+    tier_mult = 1.0 if tier == "A+" else 0.85
+    risk_pct = (ACCOUNT["risk_pct_scalp"] if mode == "SCALPING" else ACCOUNT["risk_pct_swing"]) * tier_mult
     risk_pct *= float(GLOBAL.get("live_risk_scale", 1.0))
     bal_use = float(bal_override if bal_override is not None else ACCOUNT["balance"])
     lot, risk_usd, risk_warn, risk_reject = calc_lot(
@@ -2087,6 +2198,7 @@ def evaluate_signal(
 
     sig_payload = {
         "instrument": instrument, "mode": mode, "direction": direction, "setup": setup_name,
+        "tier": tier,
         "entry": round(entry, 4), "sl": round(sl, 4),
         "tp1": round(tp1, 4), "tp2": round(tp2, 4), "tp3": round(tp3, 4),
         "trail_dist": round(trail_mult * atr, 4),
@@ -2101,6 +2213,8 @@ def evaluate_signal(
     }
     if xau_5layer is not None:
         sig_payload["xau_5layer"] = xau_5layer
+    if dxy_macro is not None:
+        sig_payload["dxy_macro"] = dxy_macro
     if not validate_price_order(sig_payload):
         logging.error(f"[eval] {instrument} {mode} | price-order invariant violated - signal dropped")
         note_reject("invariant")
@@ -2132,7 +2246,7 @@ def precompute_signals_for_threshold(
         if mode == "SCALPING" and not scalping_session_ok(instrument, bar_dt):
             continue
         res, _ = evaluate_bar_pair_arrays(
-            htf_a, htf_sh, htf_sl, htf_idx, ent_a, i, threshold, instrument=instrument, compute_diag=False
+            htf_a, htf_sh, htf_sl, htf_idx, ent_a, i, threshold, instrument=instrument, compute_diag=False, bar_dt=bar_dt
         )
         if res is not None:
             sig_cache[i] = (res[0], float(res[4]["atr"]))
@@ -2948,9 +3062,13 @@ def format_signal_message(sig: Dict[str, Any]) -> str:
         else "🧪 Mode <code>staged</code>: partial TP1 (50%) / TP2 (25%) / runner TP3 + trail."
     )
 
+    tier_lbl = "🏆 TIER A+" if sig.get("tier") == "A+" else "✅ TIER A"
+    dxy = sig.get("dxy_macro")
+    dxy_part = f" | DXY_1h: <code>{dxy['trend']}</code> (z={dxy['z']:+.1f})" if isinstance(dxy, dict) else ""
+
     return (
-        f"{badge} <b>{_esc(sig['instrument'])} | {_esc(sig['mode'])} | {_esc(sig['direction'])}</b>\n"
-        f"Bar close: <code>{_esc(sig['bar_ts'])}</code> (UTC){wib_part} | Skor: <code>{sig['score']}/100</code>\n"
+        f"{badge} <b>{_esc(sig['instrument'])} | {_esc(sig['mode'])} | {_esc(sig['direction'])}</b> | <b>{tier_lbl}</b>\n"
+        f"Bar close: <code>{_esc(sig['bar_ts'])}</code> (UTC){wib_part} | Skor: <code>{sig['score']}/100</code>{dxy_part}\n"
         f"Setup: <code>{_esc(sig['setup'])}</code> ({_esc(sig['regime'])})\n"
         f"Entry (market): <code>{sig['entry']:.2f}</code> | Sumber data: <code>{_esc(sig['source'])}</code>\n"
         f"SL: <code>{sig['sl']:.2f}</code>\n"
@@ -3767,7 +3885,9 @@ def run_xau_brief() -> None:
     micro = fetch_live_microstructure("XAUUSD", use_cache=False)
     sp = float(micro.get("spread_pts") or GLOBAL["spread_pts"]["XAUUSD"])
     news_act = news_blackout("XAUUSD")
-    lines = [f"📊 <b>Briefing 5 Lapis XAUUSD ({BOT_VERSION})</b> | Spread: <code>{sp:.2f}</code> | NewsBlock: <code>{'YA' if news_act else 'TIDAK'}</code>"]
+    dxy = _dxy_intraday_impulse()
+    dxy_txt = f" | DXY_1h: <code>{dxy['trend']}</code> (z={dxy['z']:+.1f})" if isinstance(dxy, dict) else ""
+    lines = [f"📊 <b>Briefing 5 Lapis XAUUSD ({BOT_VERSION})</b> | Spread: <code>{sp:.2f}</code> | NewsBlock: <code>{'YA' if news_act else 'TIDAK'}</code>{dxy_txt}"]
     df_htf_sw, df_ent_sw, _ = fetch_pair_locked("XAUUSD", "SWING", min_bars_override=60)
     df_htf_sc, df_ent_sc, _ = fetch_pair_locked("XAUUSD", "SCALPING", min_bars_override=60)
     df_d1_xau = fetch_twelvedata("XAU/USD", "1d", 140, 40) or df_htf_sw
