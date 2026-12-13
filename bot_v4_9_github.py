@@ -1251,7 +1251,6 @@ def evaluate_bar_pair_arrays(
     instrument: Optional[str] = None,
     live_spread_pts: Optional[float] = None,
     compute_diag: bool = True,
-    bar_dt: Optional[datetime] = None,
 ) -> Tuple[Optional[Tuple[str, int, str, str, Dict[str, float]]], str]:
     don_n = int(GLOBAL["donchian_bars"])
     if htf_idx < 80 or ent_idx < max(60, don_n + 1):
@@ -1475,14 +1474,6 @@ def evaluate_bar_pair_arrays(
         return None, f"{diag} (overextended BUY)"
     if direction == "SELL" and (rsi < GLOBAL["rsi_min_sell"] or mad_z < -GLOBAL["mad_z_max_abs"] or vwap_z < -GLOBAL["vwap_z_max_abs"]):
         return None, f"{diag} (overextended SELL)"
-
-    if instrument == "XAUUSD" and bar_dt is not None:
-        _utc_hr = bar_dt.astimezone(timezone.utc).hour
-        if _utc_hr < 7 or _utc_hr >= 19:
-            if setup_name == "BREAKOUT":
-                return None, f"{diag} (offpeak_no_breakout h={_utc_hr})"
-            if score < threshold + 4:
-                return None, f"{diag} (offpeak_low_score {score}<{threshold+4})"
 
     if direction == "BUY" and bear_ob is not None and 0.0 < (bear_ob[0] - ec) < 0.65 * htf_atr:
         return None, f"{diag} (blocked_by_bear_ob)"
@@ -2068,7 +2059,6 @@ def evaluate_signal(
     res, diag = evaluate_bar_pair_arrays(
         htf_a, htf_sh, htf_sl, htf_idx, ent_a, eval_idx, threshold,
         instrument=instrument, live_spread_pts=micro["spread_pts"],
-        bar_dt=df_ent.index[eval_idx].to_pydatetime(),
     )
 
     if res is None and mode == "SCALPING" and len(df_ent) >= 3:
@@ -2080,7 +2070,6 @@ def evaluate_signal(
                 res2, diag2 = evaluate_bar_pair_arrays(
                     htf_a, htf_sh, htf_sl, prev_htf_idx, ent_a, len(df_ent) - 2, threshold,
                     instrument=instrument, live_spread_pts=micro["spread_pts"],
-                    bar_dt=df_ent.index[-2].to_pydatetime(),
                 )
                 if res2 is not None:
                     c_now = float(ent_a["Close"][-1])
@@ -2246,7 +2235,7 @@ def precompute_signals_for_threshold(
         if mode == "SCALPING" and not scalping_session_ok(instrument, bar_dt):
             continue
         res, _ = evaluate_bar_pair_arrays(
-            htf_a, htf_sh, htf_sl, htf_idx, ent_a, i, threshold, instrument=instrument, compute_diag=False, bar_dt=bar_dt
+            htf_a, htf_sh, htf_sl, htf_idx, ent_a, i, threshold, instrument=instrument, compute_diag=False
         )
         if res is not None:
             sig_cache[i] = (res[0], float(res[4]["atr"]))
