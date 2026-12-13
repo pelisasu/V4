@@ -120,8 +120,8 @@ GLOBAL: Dict[str, Any] = {
     "mad_z_max_abs":          3.0,
     "vwap_z_max_abs":         2.2,
     "max_candle_atr":         2.6,
-    "max_dist_ema20_atr":     2.1,
-    "max_wick_ratio":         0.42,
+    "max_dist_ema20_atr":     1.85,
+    "max_wick_ratio":         0.38,
     "min_room_swing_atr":     1.15,
     "min_atr_cost_mult":      2.0,
     "max_spread_mult":        2.8,
@@ -1377,6 +1377,10 @@ def evaluate_bar_pair_arrays(
 
     if setup_name is None:
         return None, f"{diag} (no breakout/pullback)"
+    if setup_name == "BREAKOUT":
+        _hu_chk = hu if hu is not None else _hurst_exponent(ent_a["Close"][max(0, ent_idx - 299) : ent_idx + 1])
+        if _hu_chk is not None and _hu_chk < 0.44:
+            return None, f"{diag} (fakeout_hurst {_hu_chk:.2f}<0.44)"
     if (direction == "BUY" and (hc <= he200 or hc <= he50)) or (direction == "SELL" and (hc >= he200 or hc >= he50)):
         return None, f"{diag} (counter-HTF EMA50/200)"
     if direction == "BUY" and (rsi > GLOBAL["rsi_max_buy"] or mad_z > GLOBAL["mad_z_max_abs"] or vwap_z > GLOBAL["vwap_z_max_abs"]):
@@ -1991,6 +1995,48 @@ def evaluate_signal(
         tp2 = entry - tp2_mult * atr
         tp3 = entry - tp3_mult * atr
 
+    xau_5layer: Optional[Dict[str, Any]] = None
+    if instrument == "XAUUSD":
+        try:
+            ry = _fred_last("DFII10", obs_lookback=6)
+            if ry is not None:
+                ry_delta = float(ry[1])
+                macro_req = max(threshold + 8, 74)
+                if (direction == "BUY" and ry_delta >= 0.15 and score < macro_req) or (
+                    direction == "SELL" and ry_delta <= -0.15 and score < macro_req
+                ):
+                    logging.info(
+                        f"[eval] {instrument} {mode} | skip: macro DFII10 delta={ry_delta:+.2f} melawan {direction} (score {score}<{macro_req})"
+                    )
+                    note_reject("macro")
+                    return None
+        except Exception:
+            pass
+        try:
+            xau_5layer = analyze_xau_5layer_df(df_htf, df_ent, mode, spread_pts=sp_eff, news_active=False)
+            if xau_5layer.get("struktur") == "CHOPPY" or xau_5layer.get("verdict") == "LEWATI (NO TRADE)":
+                logging.info(f"[eval] {instrument} {mode} | skip: 5-layer {xau_5layer.get('struktur')} ({xau_5layer.get('verdict')})")
+                note_reject("choppy")
+                return None
+            if (direction == "BUY" and xau_5layer.get("bias") == "BEARISH") or (
+                direction == "SELL" and xau_5layer.get("bias") == "BULLISH"
+            ):
+                logging.info(f"[eval] {instrument} {mode} | skip: {direction} berlawanan bias 5-layer ({xau_5layer.get('bias')})")
+                note_reject("gate")
+                return None
+            if setup_name == "BREAKOUT" and float(xau_5layer.get("ruang_atr", 1.0)) < 0.75:
+                logging.info(f"[eval] {instrument} {mode} | skip: ruang HTF sempit ({xau_5layer.get('ruang_atr')}xATR)")
+                note_reject("gate")
+                return None
+            sl_ref = xau_5layer.get("sl_ref")
+            if isinstance(sl_ref, (int, float)) and math.isfinite(float(sl_ref)):
+                base_sl_dist = abs(entry - sl)
+                ref_dist = (entry - float(sl_ref)) if direction == "BUY" else (float(sl_ref) - entry)
+                if base_sl_dist < ref_dist <= 1.30 * base_sl_dist:
+                    sl = float(sl_ref)
+        except Exception:
+            pass
+
     risk_pct = ACCOUNT["risk_pct_scalp"] if mode == "SCALPING" else ACCOUNT["risk_pct_swing"]
     risk_pct *= float(GLOBAL.get("live_risk_scale", 1.0))
     bal_use = float(bal_override if bal_override is not None else ACCOUNT["balance"])
@@ -2020,13 +2066,8 @@ def evaluate_signal(
         "bar_ts": signal_bar_ts,
         "monitor_bar_ts": monitor_bar_ts,
     }
-    if instrument == "XAUUSD":
-        try:
-            sig_payload["xau_5layer"] = analyze_xau_5layer_df(
-                df_htf, df_ent, mode, spread_pts=sp_eff, news_active=False
-            )
-        except Exception:
-            pass
+    if xau_5layer is not None:
+        sig_payload["xau_5layer"] = xau_5layer
     if not validate_price_order(sig_payload):
         logging.error(f"[eval] {instrument} {mode} | price-order invariant violated - signal dropped")
         note_reject("invariant")
