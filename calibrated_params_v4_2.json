@@ -1,19 +1,19 @@
 {
   "XAUUSD:SWING": {
-    "enabled": false,
-    "reason": "failed_wf(folds=1/2,oos_pf=0.75,pf=0.53,mc=33%,stress2x=0.53)",
-    "sl_mult": 2.0,
-    "tp_mult": 3.8,
+    "enabled": true,
+    "reason": "preliminary_low_n_positive_pf(oos_tr=9,pf=1.50)",
+    "sl_mult": 2.3,
+    "tp_mult": 6.0,
     "trail_mult": 1.45,
     "threshold": 66,
-    "oos_trades": 8,
-    "oos_pf": 0.75,
-    "full_pf": 0.53,
-    "sqn": -1.24,
-    "stress_pf_2x": 0.53,
-    "mc_prob": 0.33,
-    "folds_passed": 1,
-    "updated_at": "2026-12-13T14:35:23Z"
+    "oos_trades": 9,
+    "oos_pf": 2.56,
+    "full_pf": 1.5,
+    "sqn": 0.79,
+    "stress_pf_2x": 1.49,
+    "mc_prob": 0.892,
+    "folds_passed": 2,
+    "updated_at": "2026-12-13T14:42:22Z"
   },
   "NAS100:SWING": {
     "enabled": false,
@@ -29,7 +29,7 @@
     "stress_pf_2x": 0.92,
     "mc_prob": 0.682,
     "folds_passed": 3,
-    "updated_at": "2026-12-13T14:35:26Z"
+    "updated_at": "2026-12-13T14:42:24Z"
   },
   "BTCUSD:SWING": {
     "enabled": true,
@@ -45,7 +45,7 @@
     "stress_pf_2x": 1.57,
     "mc_prob": 0.86,
     "folds_passed": 3,
-    "updated_at": "2026-12-13T14:35:34Z"
+    "updated_at": "2026-12-13T14:42:31Z"
   },
   "ETHUSD:SWING": {
     "enabled": false,
@@ -61,7 +61,7 @@
     "stress_pf_2x": 1.54,
     "mc_prob": 0.91,
     "folds_passed": 1,
-    "updated_at": "2026-12-13T14:35:41Z"
+    "updated_at": "2026-12-13T14:42:37Z"
   },
   "_meta": {
     "bot_version": "v5.0.0",
@@ -82,7 +82,7 @@
     "stress_pf_2x": 1.92,
     "mc_prob": 0.914,
     "folds_passed": 1,
-    "updated_at": "2026-12-13T14:35:43Z"
+    "updated_at": "2026-12-13T14:42:39Z"
   },
   "NAS100:SCALPING": {
     "enabled": false,
@@ -98,7 +98,7 @@
     "stress_pf_2x": 1.47,
     "mc_prob": 0.18,
     "folds_passed": 0,
-    "updated_at": "2026-12-13T14:35:44Z"
+    "updated_at": "2026-12-13T14:42:40Z"
   },
   "BTCUSD:SCALPING": {
     "enabled": true,
@@ -114,7 +114,7 @@
     "stress_pf_2x": 1.87,
     "mc_prob": 0.962,
     "folds_passed": 3,
-    "updated_at": "2026-12-13T14:35:55Z"
+    "updated_at": "2026-12-13T14:42:49Z"
   },
   "ETHUSD:SCALPING": {
     "enabled": false,
@@ -130,6 +130,6 @@
     "stress_pf_2x": 0.49,
     "mc_prob": 0.644,
     "folds_passed": 2,
-    "updated_at": "2026-12-13T14:36:05Z"
+    "updated_at": "2026-12-13T14:42:57Z"
   }
 }
