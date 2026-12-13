@@ -100,8 +100,9 @@ NEWS_STALE_BLOCK     = os.getenv("BOT_NEWS_STALE_BLOCK", "").strip().lower() in 
 WEEKLY_DD_LOCK_PCT   = float(os.getenv("BOT_WEEKLY_DD_LOCK_PCT", "3.0"))
 HIBERNATE_SL_STREAK  = int(os.getenv("BOT_HIBERNATE_SL_STREAK", "3"))
 HIBERNATE_HOURS      = float(os.getenv("BOT_HIBERNATE_HOURS", "24"))
-MAX_SIGNAL_AGE_MIN   = {"SCALPING": 12.0, "SWING": 90.0}
+MAX_SIGNAL_AGE_MIN   = {"SCALPING": 18.0, "SWING": 90.0}
 MAX_ENTRY_DRIFT_FRAC = float(os.getenv("BOT_MAX_ENTRY_DRIFT_FRAC", "0.30"))
+BOT_INSTRUMENTS_RAW  = os.getenv("BOT_INSTRUMENTS", "").strip()
 
 _REJECTS: Dict[str, int] = {}
 _NEWS_CACHE: Dict[str, Any] = {"ts": 0.0, "events": None}
@@ -202,6 +203,14 @@ INSTRUMENTS: Dict[str, Dict[str, Any]] = {
         "corr_bucket": "CRYPTO_BETA",
     },
 }
+
+def _active_instruments() -> List[str]:
+    if not BOT_INSTRUMENTS_RAW:
+        return list(INSTRUMENTS.keys())
+    wanted = {s.strip().upper() for s in BOT_INSTRUMENTS_RAW.split(",") if s.strip()}
+    sel = [k for k in INSTRUMENTS if k in wanted]
+    return sel or list(INSTRUMENTS.keys())
+
 
 TIMEFRAMES = {
     "SCALPING": {
@@ -1833,12 +1842,35 @@ def analyze_xau_5layer_df(
     last_sh = float(ent_sh[-1]) if len(ent_sh) and math.isfinite(ent_sh[-1]) else float(np.max(ent_a["High"][-10:-1]))
     last_sl = float(ent_sl[-1]) if len(ent_sl) and math.isfinite(ent_sl[-1]) else float(np.min(ent_a["Low"][-10:-1]))
 
+    # Deteksi Liquidity Sweep & Equal Highs/Lows (EQH/EQL) terbaru
+    win_l = min(6, len(ent_a["Low"]) - 1)
+    swept_ssl = any(
+        float(ent_a["Low"][-1 - j]) < last_sl and float(ent_a["Close"][-1 - j]) > last_sl
+        for j in range(win_l)
+    )
+    swept_bsl = any(
+        float(ent_a["High"][-1 - j]) > last_sh and float(ent_a["Close"][-1 - j]) < last_sh
+        for j in range(win_l)
+    )
+    eq_tol = max(0.35 * eff_hatr, 0.45)
+    hi_slice = ent_a["High"][-min(30, len(ent_a["High"])) : -1]
+    lo_slice = ent_a["Low"][-min(30, len(ent_a["Low"])) : -1]
+    eqh = int(np.sum(np.abs(hi_slice - last_sh) <= eq_tol)) >= 2 if len(hi_slice) else False
+    eql = int(np.sum(np.abs(lo_slice - last_sl) <= eq_tol)) >= 2 if len(lo_slice) else False
+    liq_tag = "/".join([x for x in ("EQH" if eqh else "", "EQL" if eql else "") if x]) or "Normal"
+
     if bias == "BULLISH":
-        pemicu = "BOS/CHoCH BULL" if cur_px > last_sh else "Menunggu Break LTF High"
+        if cur_px > last_sh:
+            pemicu = "BOS/CHoCH BULL (+Sweep SSL)" if swept_ssl else "BOS/CHoCH BULL"
+        else:
+            pemicu = "Sweep SSL (Tunggu Break High)" if swept_ssl else "Menunggu Break LTF High"
         ruang_atr = round(max(0.0, (tp_ref - cur_px) / eff_hatr), 2)
         wave_phase = "KOREKSI" if cur_px < imp_hi else "IMPULS"
     elif bias == "BEARISH":
-        pemicu = "BOS/CHoCH BEAR" if cur_px < last_sl else "Menunggu Break LTF Low"
+        if cur_px < last_sl:
+            pemicu = "BOS/CHoCH BEAR (+Sweep BSL)" if swept_bsl else "BOS/CHoCH BEAR"
+        else:
+            pemicu = "Sweep BSL (Tunggu Break Low)" if swept_bsl else "Menunggu Break LTF Low"
         ruang_atr = round(max(0.0, (cur_px - tp_ref) / eff_hatr), 2)
         wave_phase = "KOREKSI" if cur_px > imp_lo else "IMPULS"
     else:
@@ -1866,6 +1898,7 @@ def analyze_xau_5layer_df(
         "tp_ref": tp_ref,
         "liq_bsl": round(last_sh, 2),
         "liq_ssl": round(last_sl, 2),
+        "liq_tag": liq_tag,
         "sesi": sesi,
         "spread": round(spread_pts, 2),
         "pemicu": pemicu,
@@ -2381,7 +2414,7 @@ def run_committee_calibration(mode: str = "SWING") -> None:
         tp_grid = (2.0, 3.0, 3.8, 4.8, 6.0) if mode == "SWING" else (2.0, 3.0, 3.8, 4.8)
     out: Dict[str, Any] = {}
     lines: List[str] = []
-    for inst in INSTRUMENTS:
+    for inst in _active_instruments():
         _, df_ent, src = fetch_pair_locked(inst, mode, history=True)
         if df_ent is None or len(df_ent) < 400:
             logging.info(f"[committee-skip] {inst} insufficient history")
@@ -2510,7 +2543,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
         tp_grid = (2.0, 3.0, 3.8, 4.8) if mode == "SCALPING" else (2.2, 3.0, 3.8, 4.8, 6.0)
     sw_lb = int(GLOBAL["swing_lookback"])
 
-    for inst in INSTRUMENTS:
+    for inst in _active_instruments():
         df_htf, df_ent, src = fetch_pair_locked(inst, mode, history=True)
         if df_htf is None or df_ent is None or len(df_ent) < 400:
             logging.info(f"[cal-skip] {inst} {mode} insufficient history")
@@ -2874,7 +2907,7 @@ def _format_xau_5layer_telegram(sig: Dict[str, Any]) -> str:
         "\n\n📋 <b>Analisa 5 Lapis XAUUSD (OP Manual):</b>\n"
         f"• <b>1. Fase:</b> <code>{_esc(x['bias'])}</code> | <code>{_esc(x['wave_phase'])}</code> | Struktur: <code>{_esc(x['struktur'])}</code> (ADX {x['adx']} / ER {x['er']})\n"
         f"• <b>2. Zona Pantau:</b> Fib 50–61.8% <code>{x['fib_zone']}</code> | OB: <code>{_esc(x['ob'])}</code>\n"
-        f"• <b>3. Likuiditas & Sesi:</b> <code>{_esc(x['sesi'])}</code> | BSL <code>{x['liq_bsl']:.2f}</code> / SSL <code>{x['liq_ssl']:.2f}</code>\n"
+        f"• <b>3. Likuiditas & Sesi:</b> <code>{_esc(x['sesi'])}</code> | BSL <code>{x['liq_bsl']:.2f}</code> / SSL <code>{x['liq_ssl']:.2f}</code> ({_esc(x.get('liq_tag','Normal'))})\n"
         f"• <b>4. Pemicu & Ruang:</b> <code>{_esc(x['pemicu'])}</code> | RSI LTF <code>{x['rsi_ltf']}</code> | Ruang <code>{x['ruang_atr']}xATR</code>\n"
         f"• <b>5. Invalidasi:</b> Batal jika candle tutup melewati SL <code>{sig['sl']:.2f}</code>"
     )
@@ -3259,7 +3292,7 @@ def run_live(conn: sqlite3.Connection) -> None:
     bal_now = effective_balance(conn)
     candidates: List[Dict[str, Any]] = []
 
-    for inst in INSTRUMENTS:
+    for inst in _active_instruments():
         for mode in ("SCALPING", "SWING"):
             if mode == "SCALPING" and not ENABLE_SCALPING:
                 note_reject("scalping_off")
@@ -3737,10 +3770,11 @@ def run_xau_brief() -> None:
     lines = [f"📊 <b>Briefing 5 Lapis XAUUSD ({BOT_VERSION})</b> | Spread: <code>{sp:.2f}</code> | NewsBlock: <code>{'YA' if news_act else 'TIDAK'}</code>"]
     df_htf_sw, df_ent_sw, _ = fetch_pair_locked("XAUUSD", "SWING", min_bars_override=60)
     df_htf_sc, df_ent_sc, _ = fetch_pair_locked("XAUUSD", "SCALPING", min_bars_override=60)
+    df_d1_xau = fetch_twelvedata("XAU/USD", "1d", 140, 40) or df_htf_sw
     pairs = [
         ("SCALPING", df_htf_sc, df_ent_sc),
         ("INTRADAY", df_htf_sw, df_ent_sc),
-        ("SWING", df_htf_sw, df_ent_sw),
+        ("SWING", df_d1_xau, df_ent_sw),
     ]
     for st_name, h_df, e_df in pairs:
         r = analyze_xau_5layer_df(h_df, e_df, st_name, spread_pts=sp, news_active=news_act)
@@ -3751,7 +3785,7 @@ def run_xau_brief() -> None:
             f"\n<b>{st_name}</b> ({r['style_tf']['htf']} → {r['style_tf']['ltf']}) → <b>{r['verdict']}</b>\n"
             f"1. Fase: <code>{r['bias']}</code> | <code>{r['wave_phase']}</code> | Struktur <code>{r['struktur']}</code> (ADX {r['adx']})\n"
             f"2. Zona Fib 50–61.8%: <code>{r['fib_zone']}</code> | OB: <code>{r['ob']}</code>\n"
-            f"3. Likuiditas: BSL <code>{r['liq_bsl']:.2f}</code> / SSL <code>{r['liq_ssl']:.2f}</code> | Sesi: <code>{r['sesi']}</code>\n"
+            f"3. Likuiditas: BSL <code>{r['liq_bsl']:.2f}</code> / SSL <code>{r['liq_ssl']:.2f}</code> ({r.get('liq_tag','Normal')}) | Sesi: <code>{r['sesi']}</code>\n"
             f"4. Pemicu: <code>{r['pemicu']}</code> | RSI <code>{r['rsi_ltf']}</code> | Ruang <code>{r['ruang_atr']}xATR</code>\n"
             f"5. Invalidasi/SL: <code>{r['sl_ref']:.2f}</code> | Target/TP: <code>{r['tp_ref']:.2f}</code>"
         )
@@ -3768,7 +3802,7 @@ def run_check(conn: sqlite3.Connection) -> None:
         f"🩺 <b>Bot {BOT_VERSION} Check</b> | Open Trades: <code>{open_cnt}</code> | "
         f"Style: <code>{EXIT_STYLE}</code> | Bal: <code>${bal_now:,.2f}</code>"
     ]
-    for inst in INSTRUMENTS:
+    for inst in _active_instruments():
         micro = fetch_live_microstructure(inst, use_cache=False)
         px = f"{micro['price']:.2f}" if micro["price"] else "feed-fallback"
         venue_info = f" vs {micro['cross_venue']}" if micro["cross_ok"] else ""
