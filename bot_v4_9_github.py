@@ -66,10 +66,15 @@ CHART_PATH  = os.getenv("BOT_CHART_PATH", "backtest_performance_v4_2.png")
 COMMITTEE_PARAMS_PATH = os.getenv("BOT_COMMITTEE_PATH", "committee_params_v1.json")
 LATEST_SIGNALS_PATH   = os.getenv("BOT_LATEST_SIGNALS_PATH", "latest_signals.json")
 
-TELEGRAM_BOT_TOKEN  = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID    = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-TWELVEDATA_API_KEY  = os.getenv("TWELVEDATA_API_KEY", "").strip()
+def _clean_secret(val: str) -> str:
+    return val.strip().strip('"').strip("'").strip()
+
+
+_raw_tg_token = _clean_secret(os.getenv("TELEGRAM_BOT_TOKEN", ""))
+TELEGRAM_BOT_TOKEN  = re.sub(r"^bot(?=\d+:)", "", _raw_tg_token, flags=re.IGNORECASE)
+TELEGRAM_CHAT_ID    = _clean_secret(os.getenv("TELEGRAM_CHAT_ID", ""))
+DISCORD_WEBHOOK_URL = _clean_secret(os.getenv("DISCORD_WEBHOOK_URL", ""))
+TWELVEDATA_API_KEY  = _clean_secret(os.getenv("TWELVEDATA_API_KEY", ""))
 
 NY_TZ  = ZoneInfo("America/New_York")
 LDN_TZ = ZoneInfo("Europe/London")
@@ -1764,10 +1769,11 @@ def analyze_xau_5layer_df(
 
     recent_hi = float(np.max(htf_a["High"][-12:]))
     recent_lo = float(np.min(htf_a["Low"][-12:]))
-    band_atr = (recent_hi - recent_lo) / max(hatr, 1e-9)
-    ema_sep_atr = abs(he20 - he50) / max(hatr, 1e-9)
+    eff_hatr = max(hatr, 1.5 if mode in ("INTRADAY", "SWING") else 0.8)
+    band_atr = (recent_hi - recent_lo) / eff_hatr
+    ema_sep_atr = abs(he20 - he50) / eff_hatr
 
-    clean = not ((adx < 17.5 and er < 0.22) or (band_atr < 2.2 and ema_sep_atr < 0.25))
+    clean = (adx >= 16.0) and not ((adx < 17.5 and er < 0.22) or (band_atr < 2.2 and ema_sep_atr < 0.25))
     struktur = "BERSIH" if (clean and (adx >= 20.0 or er >= 0.26 or (adx >= 18.0 and ema_sep_atr >= 0.45))) else "CHOPPY"
 
     if he20 > he50 and hc > he50:
@@ -1777,26 +1783,34 @@ def analyze_xau_5layer_df(
     else:
         bias = "NETRAL"
 
+    win_imp = min(48, len(htf_a["Low"]))
     imp_lo = float(np.min(htf_a["Low"][-25:]))
     imp_hi = float(np.max(htf_a["High"][-25:]))
-    leg = max(imp_hi - imp_lo, hatr)
+    if (imp_hi - imp_lo) < 2.5 * eff_hatr and win_imp > 25:
+        imp_lo = float(np.min(htf_a["Low"][-win_imp:]))
+        imp_hi = float(np.max(htf_a["High"][-win_imp:]))
+    leg = max(imp_hi - imp_lo, 2.0 * eff_hatr)
     if bias == "BEARISH":
         fib50 = round(imp_lo + 0.500 * leg, 2)
         fib618 = round(imp_lo + 0.618 * leg, 2)
         tp_ref = round(imp_lo, 2)
+        sl_ref = round(imp_hi + 0.35 * eff_hatr, 2)
     else:
         fib50 = round(imp_hi - 0.500 * leg, 2)
         fib618 = round(imp_hi - 0.618 * leg, 2)
         tp_ref = round(imp_hi, 2)
+        sl_ref = round(imp_lo - 0.35 * eff_hatr, 2)
 
     ob_txt = "Fib 50%-61.8% murni"
     for idx in range(max(2, len(df_htf) - 24), len(df_htf) - 2):
         o_i, h_i, l_i, c_i = float(htf_a["Open"][idx]), float(htf_a["High"][idx]), float(htf_a["Low"][idx]), float(htf_a["Close"][idx])
         c_nxt = float(htf_a["Close"][idx + 1])
-        if bias == "BULLISH" and c_i < o_i and (c_nxt - h_i) >= 0.8 * hatr:
+        if bias == "BULLISH" and c_i < o_i and (c_nxt - h_i) >= 0.8 * eff_hatr:
             ob_txt = f"BULL_OB [{l_i:.2f}-{h_i:.2f}]"
-        elif bias == "BEARISH" and c_i > o_i and (l_i - c_nxt) >= 0.8 * hatr:
+            sl_ref = round(min(sl_ref, l_i - 0.25 * eff_hatr), 2)
+        elif bias == "BEARISH" and c_i > o_i and (l_i - c_nxt) >= 0.8 * eff_hatr:
             ob_txt = f"BEAR_OB [{l_i:.2f}-{h_i:.2f}]"
+            sl_ref = round(max(sl_ref, h_i + 0.25 * eff_hatr), 2)
 
     ny = now_utc().astimezone(NY_TZ)
     ldn = now_utc().astimezone(LDN_TZ)
@@ -1816,11 +1830,11 @@ def analyze_xau_5layer_df(
 
     if bias == "BULLISH":
         pemicu = "BOS/CHoCH BULL" if cur_px > last_sh else "Menunggu Break LTF High"
-        ruang_atr = round(max(0.0, (tp_ref - cur_px) / max(eatr, 1e-9)), 2)
+        ruang_atr = round(max(0.0, (tp_ref - cur_px) / eff_hatr), 2)
         wave_phase = "KOREKSI" if cur_px < imp_hi else "IMPULS"
     elif bias == "BEARISH":
         pemicu = "BOS/CHoCH BEAR" if cur_px < last_sl else "Menunggu Break LTF Low"
-        ruang_atr = round(max(0.0, (cur_px - tp_ref) / max(eatr, 1e-9)), 2)
+        ruang_atr = round(max(0.0, (cur_px - tp_ref) / eff_hatr), 2)
         wave_phase = "KOREKSI" if cur_px > imp_lo else "IMPULS"
     else:
         pemicu = "NONE"
@@ -1843,6 +1857,7 @@ def analyze_xau_5layer_df(
         "er": round(er, 2),
         "fib_zone": f"{min(fib50, fib618):.2f}-{max(fib50, fib618):.2f}",
         "ob": ob_txt,
+        "sl_ref": sl_ref,
         "tp_ref": tp_ref,
         "liq_bsl": round(last_sh, 2),
         "liq_ssl": round(last_sl, 2),
@@ -2707,6 +2722,11 @@ def send_telegram(text: str, chat_id: Optional[str] = None, retries: int = 4) ->
     if not TELEGRAM_BOT_TOKEN or not cid:
         logging.warning("[telegram] skip kirim: TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID kosong")
         return False
+    if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{20,}", TELEGRAM_BOT_TOKEN):
+        logging.error(
+            "[telegram] format TELEGRAM_BOT_TOKEN tidak valid "
+            "(harus <angka_id>:<token_acak> tanpa spasi/tanda kutip/awalan 'bot', contoh dari @BotFather)"
+        )
     url, delay = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", 1.0
     for attempt in range(1, retries + 1):
         try:
@@ -2724,6 +2744,11 @@ def send_telegram(text: str, chat_id: Optional[str] = None, retries: int = 4) ->
                 time.sleep(wait_s)
                 continue
             logging.error(f"[telegram] HTTP {r.status_code} (percobaan {attempt}/{retries}): {r.text[:250]}")
+            if r.status_code == 401:
+                logging.error(
+                    "[telegram] 401 Unauthorized: TELEGRAM_BOT_TOKEN di GitHub Secrets salah, dicabut/revoke, "
+                    "atau ada karakter salah — ambil ulang token aktif dari @BotFather lalu update secret TELEGRAM_BOT_TOKEN"
+                )
             if r.status_code in (400, 401, 403, 404):
                 return False
         except Exception as exc:
@@ -3659,11 +3684,13 @@ def run_xau_brief() -> None:
             f"1. Fase: <code>{r['bias']}</code> | <code>{r['wave_phase']}</code> | Struktur <code>{r['struktur']}</code> (ADX {r['adx']})\n"
             f"2. Zona Fib 50–61.8%: <code>{r['fib_zone']}</code> | OB: <code>{r['ob']}</code>\n"
             f"3. Likuiditas: BSL <code>{r['liq_bsl']:.2f}</code> / SSL <code>{r['liq_ssl']:.2f}</code> | Sesi: <code>{r['sesi']}</code>\n"
-            f"4. Pemicu: <code>{r['pemicu']}</code> | RSI <code>{r['rsi_ltf']}</code> | Ruang <code>{r['ruang_atr']}xATR</code>"
+            f"4. Pemicu: <code>{r['pemicu']}</code> | RSI <code>{r['rsi_ltf']}</code> | Ruang <code>{r['ruang_atr']}xATR</code>\n"
+            f"5. Invalidasi/SL: <code>{r['sl_ref']:.2f}</code> | Target/TP: <code>{r['tp_ref']:.2f}</code>"
         )
     msg = "\n".join(lines)
     logging.info(msg)
-    send_telegram(msg)
+    if not send_telegram(msg):
+        raise RuntimeError("Gagal mengirim briefing 5 lapis XAUUSD ke Telegram.")
 
 
 def run_check(conn: sqlite3.Connection) -> None:
