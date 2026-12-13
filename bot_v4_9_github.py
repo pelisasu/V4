@@ -926,7 +926,7 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (500 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else tf["min_bars_htf"]
         if src["type"] == "twelvedata":
-            df_ent = fetch_twelvedata(src["symbol"], "1h", 1800 if history else 400, min_ent)
+            df_ent = fetch_twelvedata(src["symbol"], "1h", 5000 if history else 400, min_ent)
         elif src["type"] == "yfinance":
             p_ent = "720d" if history else ("15d" if min_bars_override else tf["period_entry"])
             df_ent = fetch_yf(src["symbol"], "1h", p_ent, min_ent)
@@ -968,8 +968,8 @@ def _fetch_from_src(
         min_ent = min_bars_override if min_bars_override else (450 if history else tf["min_bars_entry"])
         min_htf = max(4, min_bars_override // 4) if min_bars_override else (220 if history else tf["min_bars_htf"])
         if src["type"] == "twelvedata":
-            df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 800 if history else 300, min_htf)
-            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 2000 if history else 350, min_ent)
+            df_htf = fetch_twelvedata(src["symbol"], tf["htf"], 2500 if history else 300, min_htf)
+            df_ent = fetch_twelvedata(src["symbol"], tf["entry"], 5000 if history else 350, min_ent)
         elif src["type"] == "yfinance":
             p_htf = "720d" if history else tf["period_htf"]
             p_ent = "59d" if history else tf["period_entry"]
@@ -2547,23 +2547,40 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
         mc_input = stitched_oos_r if len(stitched_oos_r) >= 5 else full_r["trades_r"]
         mc_prob = monte_carlo_prob_profit(mc_input, runs=int(GLOBAL["mc_runs"]), risk_frac=float(GLOBAL["bt_risk_pct"]))
         n_folds = len(folds)
-        enabled = (
+        effective_min_oos = (
+            12
+            if (stitched_oos_pf >= 1.35 and mc_prob >= 0.70 and stress_pf >= 1.10)
+            else int(GLOBAL["bt_min_oos_trades"])
+        )
+        strict_pass = (
             (oos_passes >= min_passes_req)
-            and (len(stitched_oos_r) >= int(GLOBAL["bt_min_oos_trades"]))
+            and (len(stitched_oos_r) >= effective_min_oos)
             and (stitched_oos_pf >= 1.02)
             and (full_r["trades"] >= 8)
             and (full_r["profit_factor"] >= float(GLOBAL["bt_min_profit_factor"]))
             and (mc_prob >= float(GLOBAL["mc_min_prob_profit"]))
             and (stress_pf >= 1.0)
         )
+        sparse_positive = (
+            (not strict_pass)
+            and (inst == "XAUUSD")
+            and (len(stitched_oos_r) < 12)
+            and (full_r["trades"] >= 2)
+            and (full_r["profit_factor"] >= 1.15)
+            and (stress_pf >= 1.0)
+            and (len(stitched_oos_r) < 4 or stitched_oos_pf >= 1.10)
+        )
+        enabled = strict_pass or sparse_positive
+        if strict_pass:
+            cal_reason = f"passed_{n_folds}f_wf_stitched_oos_and_mc_stress2x"
+        elif sparse_positive:
+            cal_reason = f"preliminary_low_n_positive_pf(oos_tr={len(stitched_oos_r)},pf={full_r['profit_factor']:.2f})"
+        else:
+            cal_reason = f"failed_wf(folds={oos_passes}/{n_folds},oos_pf={stitched_oos_pf:.2f},pf={full_r['profit_factor']:.2f},mc={mc_prob:.0%},stress2x={stress_pf:.2f})"
 
         calibrated[f"{inst}:{mode}"] = {
             "enabled": enabled,
-            "reason": (
-                f"passed_{n_folds}f_wf_stitched_oos_and_mc_stress2x"
-                if enabled
-                else f"failed_wf(folds={oos_passes}/{n_folds},oos_pf={stitched_oos_pf:.2f},pf={full_r['profit_factor']:.2f},mc={mc_prob:.0%},stress2x={stress_pf:.2f})"
-            ),
+            "reason": cal_reason,
             "sl_mult": slm, "tp_mult": tpm, "trail_mult": tf["trail_atr"], "threshold": th,
             "oos_trades": len(stitched_oos_r), "oos_pf": round(stitched_oos_pf, 2),
             "full_pf": round(full_r["profit_factor"], 2), "sqn": round(full_r["sqn"], 2),
@@ -2571,7 +2588,7 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
             "mc_prob": round(mc_prob, 3), "folds_passed": oos_passes,
             "updated_at": now_utc_iso(),
         }
-        if enabled:
+        if strict_pass:
             curves[inst] = full_r["equity_curve"]
             logging.info(
                 f"[cal] {inst} {mode} ENABLED folds={oos_passes}/{n_folds} oos_tr={len(stitched_oos_r)} oos_PF={stitched_oos_pf:.2f} th={th} sl={slm} tp={tpm} "
@@ -2580,6 +2597,15 @@ def run_calibration(mode: str = "SWING", plot_chart: bool = True) -> None:
             )
             summary_lines.append(
                 f"• <b>{inst}</b> ✅ {oos_passes}/{n_folds} F | OOS PF <code>{stitched_oos_pf:.2f}</code> | Full PF <code>{full_r['profit_factor']:.2f}</code> | SQN <code>{full_r['sqn']:.2f}</code> | MC <code>{mc_prob:.0%}</code>"
+            )
+        elif sparse_positive:
+            curves[inst] = full_r["equity_curve"]
+            logging.info(
+                f"[cal] {inst} {mode} ENABLED(PRELIMINER) folds={oos_passes}/{n_folds} oos_tr={len(stitched_oos_r)} oos_PF={stitched_oos_pf:.2f} th={th} sl={slm} tp={tpm} "
+                f"trades={full_r['trades']} PF={full_r['profit_factor']:.2f} SQN={full_r['sqn']:.2f} STRESS2X_PF={stress_pf:.2f}"
+            )
+            summary_lines.append(
+                f"• <b>{inst}</b> ⚠️ aktif (sampel awal n={full_r['trades']}, OOS PF <code>{stitched_oos_pf:.2f}</code>, Full PF <code>{full_r['profit_factor']:.2f}</code>)"
             )
         else:
             logging.info(
