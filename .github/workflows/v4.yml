@@ -1,0 +1,110 @@
+name: XAUUSD Telegram Signal Bot (v4.9.0-hardened)
+
+on:
+  # Jalan otomatis setiap 15 menit (menit ke 1, 16, 31, 46 UTC agar candle 15m/1h baru selesai close)
+  schedule:
+    - cron: "1,16,31,46 * * * *"
+    # Opsional: audit harian pukul 23:05 UTC (06:05 WIB) & kalibrasi backtest Sabtu pukul 02:10 UTC
+    - cron: "5 23 * * 1-5"
+    - cron: "10 2 * * 6"
+
+  # Tombol "Run workflow" manual di tab Actions GitHub
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode eksekusi bot"
+        required: true
+        default: "live"
+        type: choice
+        options:
+          - live
+          - xau-brief
+          - check
+          - audit
+          - backtest
+          - both
+          - committee
+          - self-test
+
+# Mencegah 2 job berjalan bersamaan & merusak database SQLite
+concurrency:
+  group: xauusd-signal-bot-state
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      # Ganti nama file di bawah sesuai nama file .py di root repo GitHub Anda (mis. bot.py)
+      BOT_FILE: bot_v4_9_github.py
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+      BOT_EXIT_STYLE: "manual"
+      BOT_ENABLE_SCALPING: "1"
+      BOT_BALANCE: "10000.0"
+      BOT_RISK_SCALP: "0.50"
+      BOT_RISK_SWING: "0.75"
+      BOT_NEWS_BLOCK_MIN: "45"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests numpy pandas yfinance matplotlib
+
+      - name: Pilih mode eksekusi
+        id: pick_mode
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "10 2 * * 6" ]; then
+            echo "mode=backtest" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "5 23 * * 1-5" ]; then
+            echo "mode=audit" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=live" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Jalankan self-test cepat
+        run: python "$BOT_FILE" --mode self-test
+
+      - name: Jalankan bot (${{ steps.pick_mode.outputs.mode }})
+        run: python "$BOT_FILE" --mode "${{ steps.pick_mode.outputs.mode }}"
+
+      - name: Simpan state DB & hasil kalibrasi ke repo
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in trading_signals_v4_2.db calibrated_params_v4_2.json committee_params_v1.json latest_signals.json backtest_performance_v4_2.png; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(bot): update state [${{ steps.pick_mode.outputs.mode }}]"
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || true
+            git push
+          else
+            echo "Tidak ada perubahan state."
+          fi
