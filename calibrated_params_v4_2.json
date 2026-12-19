@@ -1,35 +1,35 @@
 {
   "XAUUSD:SWING": {
     "enabled": false,
-    "reason": "failed_wf(folds=1/3,oos_pf=1.15,pf=1.65,mc=63%,stress2x=1.57)",
+    "reason": "failed_wf(folds=1/3,oos_pf=1.08,pf=1.65,mc=57%,stress2x=1.57)",
     "sl_mult": 2.0,
     "tp_mult": 4.8,
     "trail_mult": 1.45,
     "threshold": 66,
     "oos_trades": 23,
-    "oos_pf": 1.15,
+    "oos_pf": 1.08,
     "full_pf": 1.65,
     "sqn": 1.44,
     "stress_pf_2x": 1.57,
-    "mc_prob": 0.628,
+    "mc_prob": 0.566,
     "folds_passed": 1,
-    "updated_at": "2026-12-17T03:08:14Z"
+    "updated_at": "2026-12-19T01:57:43Z"
   },
   "NAS100:SWING": {
     "enabled": false,
-    "reason": "failed_wf(folds=2/4,oos_pf=1.57,pf=1.03,mc=70%,stress2x=1.03)",
-    "sl_mult": 2.3,
-    "tp_mult": 4.8,
+    "reason": "failed_wf(folds=1/4,oos_pf=0.91,pf=0.34,mc=36%,stress2x=0.34)",
+    "sl_mult": 2.0,
+    "tp_mult": 6.0,
     "trail_mult": 1.45,
-    "threshold": 66,
-    "oos_trades": 11,
-    "oos_pf": 1.57,
-    "full_pf": 1.03,
-    "sqn": 0.08,
-    "stress_pf_2x": 1.03,
-    "mc_prob": 0.7,
-    "folds_passed": 2,
-    "updated_at": "2026-12-17T03:08:16Z"
+    "threshold": 74,
+    "oos_trades": 10,
+    "oos_pf": 0.91,
+    "full_pf": 0.34,
+    "sqn": -2.01,
+    "stress_pf_2x": 0.34,
+    "mc_prob": 0.358,
+    "folds_passed": 1,
+    "updated_at": "2026-12-19T01:57:44Z"
   },
   "BTCUSD:SWING": {
     "enabled": true,
@@ -45,7 +45,7 @@
     "stress_pf_2x": 1.31,
     "mc_prob": 0.678,
     "folds_passed": 2,
-    "updated_at": "2026-12-17T03:08:29Z"
+    "updated_at": "2026-12-19T01:57:54Z"
   },
   "ETHUSD:SWING": {
     "enabled": false,
@@ -61,7 +61,7 @@
     "stress_pf_2x": 1.24,
     "mc_prob": 0.526,
     "folds_passed": 2,
-    "updated_at": "2026-12-17T03:08:41Z"
+    "updated_at": "2026-12-19T01:58:04Z"
   },
   "_meta": {
     "bot_version": "v5.0.0",
@@ -70,35 +70,35 @@
   },
   "XAUUSD:SCALPING": {
     "enabled": true,
-    "reason": "preliminary_low_n_positive_pf(oos_tr=8,pf=3.55)",
+    "reason": "preliminary_low_n_positive_pf(oos_tr=8,pf=4.20)",
     "sl_mult": 1.7,
     "tp_mult": 4.8,
     "trail_mult": 1.25,
     "threshold": 74,
     "oos_trades": 8,
     "oos_pf": 4.66,
-    "full_pf": 3.55,
-    "sqn": 2.17,
-    "stress_pf_2x": 3.46,
+    "full_pf": 4.2,
+    "sqn": 2.41,
+    "stress_pf_2x": 4.08,
     "mc_prob": 0.954,
     "folds_passed": 2,
-    "updated_at": "2026-12-17T03:08:56Z"
+    "updated_at": "2026-12-19T01:58:17Z"
   },
   "NAS100:SCALPING": {
     "enabled": false,
-    "reason": "failed_wf(folds=1/3,oos_pf=1.05,pf=2.77,mc=54%,stress2x=2.76)",
-    "sl_mult": 2.0,
+    "reason": "failed_wf(folds=1/3,oos_pf=0.96,pf=2.08,mc=45%,stress2x=2.06)",
+    "sl_mult": 1.7,
     "tp_mult": 4.8,
     "trail_mult": 1.25,
     "threshold": 66,
     "oos_trades": 8,
-    "oos_pf": 1.05,
-    "full_pf": 2.77,
-    "sqn": 1.43,
-    "stress_pf_2x": 2.76,
-    "mc_prob": 0.536,
+    "oos_pf": 0.96,
+    "full_pf": 2.08,
+    "sqn": 0.98,
+    "stress_pf_2x": 2.06,
+    "mc_prob": 0.454,
     "folds_passed": 1,
-    "updated_at": "2026-12-17T03:08:58Z"
+    "updated_at": "2026-12-19T01:58:18Z"
   },
   "BTCUSD:SCALPING": {
     "enabled": true,
@@ -107,29 +107,29 @@
     "tp_mult": 3.0,
     "trail_mult": 1.25,
     "threshold": 66,
-    "oos_trades": 28,
-    "oos_pf": 1.66,
+    "oos_trades": 27,
+    "oos_pf": 1.7,
     "full_pf": 1.66,
     "sqn": 1.56,
     "stress_pf_2x": 1.47,
-    "mc_prob": 0.884,
+    "mc_prob": 0.906,
     "folds_passed": 4,
-    "updated_at": "2026-12-17T03:09:12Z"
+    "updated_at": "2026-12-19T01:58:30Z"
   },
   "ETHUSD:SCALPING": {
     "enabled": false,
-    "reason": "failed_wf(folds=0/4,oos_pf=0.58,pf=0.87,mc=11%,stress2x=0.71)",
+    "reason": "failed_wf(folds=1/4,oos_pf=0.63,pf=0.87,mc=17%,stress2x=0.71)",
     "sl_mult": 2.3,
     "tp_mult": 3.8,
     "trail_mult": 1.25,
     "threshold": 66,
-    "oos_trades": 21,
-    "oos_pf": 0.58,
+    "oos_trades": 20,
+    "oos_pf": 0.63,
     "full_pf": 0.87,
     "sqn": -0.37,
     "stress_pf_2x": 0.71,
-    "mc_prob": 0.108,
-    "folds_passed": 0,
-    "updated_at": "2026-12-17T03:09:27Z"
+    "mc_prob": 0.166,
+    "folds_passed": 1,
+    "updated_at": "2026-12-19T01:58:41Z"
   }
 }
