@@ -1,10 +1,9 @@
 {
- "schema": "bot-signals-v2",
- "bot_version": "v5.0.0",
- "generated_at": "2026-12-25T07:18:32Z",
+ "schema": "bot-signals-v1",
+ "generated_at": "2026-12-25T08:53:14Z",
  "exit_style": "manual",
  "max_age_min": {
-  "SCALPING": 12.0,
+  "SCALPING": 18.0,
   "SWING": 90.0
  },
  "max_entry_drift_frac": 0.3,
