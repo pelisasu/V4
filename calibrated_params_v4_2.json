@@ -13,23 +13,23 @@
     "stress_pf_2x": 1.64,
     "mc_prob": 0.734,
     "folds_passed": 2,
-    "updated_at": "2026-12-26T02:50:23Z"
+    "updated_at": "2026-12-26T08:31:02Z"
   },
   "NAS100:SWING": {
-    "enabled": true,
-    "reason": "passed_4f_wf_stitched_oos_and_mc_stress2x",
-    "sl_mult": 2.3,
-    "tp_mult": 4.8,
+    "enabled": false,
+    "reason": "failed_wf(folds=1/4,oos_pf=1.28,pf=0.34,mc=61%,stress2x=0.34)",
+    "sl_mult": 2.0,
+    "tp_mult": 6.0,
     "trail_mult": 1.45,
-    "threshold": 66,
-    "oos_trades": 12,
-    "oos_pf": 2.09,
-    "full_pf": 1.12,
-    "sqn": 0.26,
-    "stress_pf_2x": 1.12,
-    "mc_prob": 0.87,
-    "folds_passed": 3,
-    "updated_at": "2026-12-26T02:50:26Z"
+    "threshold": 74,
+    "oos_trades": 10,
+    "oos_pf": 1.28,
+    "full_pf": 0.34,
+    "sqn": -2.01,
+    "stress_pf_2x": 0.34,
+    "mc_prob": 0.614,
+    "folds_passed": 1,
+    "updated_at": "2026-12-26T08:31:04Z"
   },
   "BTCUSD:SWING": {
     "enabled": true,
@@ -43,25 +43,25 @@
     "full_pf": 1.38,
     "sqn": 1.04,
     "stress_pf_2x": 1.25,
-    "mc_prob": 0.632,
+    "mc_prob": 0.628,
     "folds_passed": 2,
-    "updated_at": "2026-12-26T02:50:40Z"
+    "updated_at": "2026-12-26T08:31:14Z"
   },
   "ETHUSD:SWING": {
     "enabled": false,
-    "reason": "failed_wf(folds=2/4,oos_pf=1.22,pf=1.38,mc=66%,stress2x=1.36)",
+    "reason": "failed_wf(folds=2/4,oos_pf=1.20,pf=1.38,mc=62%,stress2x=1.36)",
     "sl_mult": 2.3,
     "tp_mult": 6.0,
     "trail_mult": 1.45,
     "threshold": 66,
-    "oos_trades": 17,
-    "oos_pf": 1.22,
+    "oos_trades": 18,
+    "oos_pf": 1.2,
     "full_pf": 1.38,
     "sqn": 0.89,
     "stress_pf_2x": 1.36,
-    "mc_prob": 0.664,
+    "mc_prob": 0.622,
     "folds_passed": 2,
-    "updated_at": "2026-12-26T02:50:53Z"
+    "updated_at": "2026-12-26T08:31:24Z"
   },
   "_meta": {
     "bot_version": "v5.0.0",
@@ -82,7 +82,7 @@
     "stress_pf_2x": 3.13,
     "mc_prob": 0.966,
     "folds_passed": 2,
-    "updated_at": "2026-12-26T02:51:09Z"
+    "updated_at": "2026-12-26T08:31:37Z"
   },
   "NAS100:SCALPING": {
     "enabled": false,
@@ -98,7 +98,7 @@
     "stress_pf_2x": 2.56,
     "mc_prob": 0.408,
     "folds_passed": 1,
-    "updated_at": "2026-12-26T02:51:10Z"
+    "updated_at": "2026-12-26T08:31:38Z"
   },
   "BTCUSD:SCALPING": {
     "enabled": true,
@@ -108,28 +108,28 @@
     "trail_mult": 1.25,
     "threshold": 66,
     "oos_trades": 24,
-    "oos_pf": 1.7,
-    "full_pf": 1.63,
-    "sqn": 1.37,
-    "stress_pf_2x": 1.23,
-    "mc_prob": 0.908,
+    "oos_pf": 1.4,
+    "full_pf": 1.56,
+    "sqn": 1.27,
+    "stress_pf_2x": 1.19,
+    "mc_prob": 0.79,
     "folds_passed": 3,
-    "updated_at": "2026-12-26T02:51:26Z"
+    "updated_at": "2026-12-26T08:31:50Z"
   },
   "ETHUSD:SCALPING": {
     "enabled": false,
-    "reason": "failed_wf(folds=2/4,oos_pf=0.91,pf=0.89,mc=43%,stress2x=0.72)",
+    "reason": "failed_wf(folds=1/4,oos_pf=0.47,pf=0.89,mc=15%,stress2x=0.72)",
     "sl_mult": 2.3,
     "tp_mult": 3.8,
     "trail_mult": 1.25,
     "threshold": 66,
-    "oos_trades": 14,
-    "oos_pf": 0.91,
+    "oos_trades": 13,
+    "oos_pf": 0.47,
     "full_pf": 0.89,
     "sqn": -0.31,
     "stress_pf_2x": 0.72,
-    "mc_prob": 0.432,
-    "folds_passed": 2,
-    "updated_at": "2026-12-26T02:51:41Z"
+    "mc_prob": 0.148,
+    "folds_passed": 1,
+    "updated_at": "2026-12-26T08:32:02Z"
   }
 }
